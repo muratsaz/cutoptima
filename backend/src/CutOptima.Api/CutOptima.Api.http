@@ -1,0 +1,70 @@
+@baseUrl = http://localhost:5249
+@plannerUsername = planner
+@plannerPassword = <SET_PLANNER_PASSWORD>
+@accessToken = <PASTE_ACCESS_TOKEN>
+@refreshToken = <PASTE_REFRESH_TOKEN>
+@machine1DId = <MACHINE_1D_GUID>
+@stock1DId = <STOCK_1D_GUID>
+@order1DId = <ORDER_1D_GUID>
+@machine2DId = <MACHINE_2D_GUID>
+@stock2DId = <STOCK_2D_GUID>
+@order2DId = <ORDER_2D_GUID>
+
+### 1. Health Check
+GET {{baseUrl}}/health
+Accept: application/json
+
+### 2. Login (Obtain JWT Access & Refresh Tokens)
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "{{plannerUsername}}",
+  "password": "{{plannerPassword}}"
+}
+
+### 3. Refresh Token (Atomic Rotation)
+POST {{baseUrl}}/api/auth/refresh
+Content-Type: application/json
+
+{
+  "refreshToken": "{{refreshToken}}"
+}
+
+### 4. List Machine Profiles, Stocks & Orders
+GET {{baseUrl}}/api/machine-profiles
+Authorization: Bearer {{accessToken}}
+
+###
+GET {{baseUrl}}/api/stocks
+Authorization: Bearer {{accessToken}}
+
+###
+GET {{baseUrl}}/api/orders
+Authorization: Bearer {{accessToken}}
+
+### 5. Run 1D Roll Slitting Optimization
+POST {{baseUrl}}/api/cutting-jobs/optimize
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "machineProfileId": "{{machine1DId}}",
+  "stockItemIds": ["{{stock1DId}}"],
+  "orderIds": ["{{order1DId}}"],
+  "optimizationMode": "MinWaste",
+  "maxSolveSeconds": 10
+}
+
+### 6. Run 2D Guillotine Sheet Cutting Optimization
+POST {{baseUrl}}/api/cutting-jobs/optimize
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "machineProfileId": "{{machine2DId}}",
+  "stockItemIds": ["{{stock2DId}}"],
+  "orderIds": ["{{order2DId}}"],
+  "optimizationMode": "MinWaste",
+  "maxSolveSeconds": 10
+}

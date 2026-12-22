@@ -1,0 +1,130 @@
+using System.Text;
+using System.Text.Json.Serialization;
+using CutOptima.Api.Middleware;
+using CutOptima.Infrastructure;
+using CutOptima.Infrastructure.Persistence;
+using CutOptima.Infrastructure.Persistence.Seed;
+using CutOptima.Infrastructure.Security;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi.Models;
+using Serilog;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Host.UseSerilog((ctx, services, cfg) =>
+    cfg.ReadFrom.Configuration(ctx.Configuration)
+       .ReadFrom.Services(services)
+       .Enrich.FromLogContext()
+       .WriteTo.Console());
+
+builder.Services.AddInfrastructure(builder.Configuration);
+
+builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+
+builder.Services.AddControllers()
+    .AddJsonOptions(opts =>
+    {
+        opts.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+    });
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer();
+
+builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+    .Configure<IOptions<JwtSettings>>((opts, jwtOpts) =>
+    {
+        var s = jwtOpts.Value;
+        JwtSettings.ValidateSecretKeyOrThrow(s.SecretKey);
+
+        opts.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            ValidIssuer = s.Issuer,
+            ValidAudience = s.Audience,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(s.SecretKey)),
+            ClockSkew = TimeSpan.FromSeconds(30)
+        };
+    });
+
+builder.Services.AddAuthorization();
+
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(c =>
+{
+    c.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "CutOptima Core API",
+        Version = "v1",
+        Description = "Industrial 1D Roll Slitting & 2D Guillotine Sheet Cutting Optimization Platform API."
+    });
+    c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Name = "Authorization",
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT",
+        In = ParameterLocation.Header,
+        Description = "Enter JWT Bearer token."
+    });
+    c.AddSecurityRequirement(new OpenApiSecurityRequirement
+    {
+        {
+            new OpenApiSecurityScheme
+            {
+                Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" }
+            },
+            Array.Empty<string>()
+        }
+    });
+});
+
+var app = builder.Build();
+
+// Fail-fast startup check for external Jwt:SecretKey (rejects missing, short, or known example keys)
+JwtSettings.ValidateSecretKeyOrThrow(app.Services.GetRequiredService<IOptions<JwtSettings>>().Value.SecretKey);
+
+app.UseSerilogRequestLogging();
+app.UseExceptionHandler();
+
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/health", async (CutOptimaDbContext db, CancellationToken ct) =>
+{
+    var dbOk = await db.Database.CanConnectAsync(ct);
+    return Results.Ok(new
+    {
+        status = dbOk ? "healthy" : "degraded",
+        service = "CutOptima.Api",
+        database = dbOk ? "connected" : "unreachable"
+    });
+}).AllowAnonymous();
+
+app.MapControllers();
+
+// Auto-apply migrations & idempotent seed in Development (skipped during Testing where tests control DB lifecycle)
+if (app.Environment.IsDevelopment())
+{
+    using var scope = app.Services.CreateScope();
+    var db = scope.ServiceProvider.GetRequiredService<CutOptimaDbContext>();
+    await db.Database.MigrateAsync();
+    var seeder = scope.ServiceProvider.GetRequiredService<DbSeeder>();
+    await seeder.SeedAsync();
+}
+
+app.Run();
+
+public partial class Program;
