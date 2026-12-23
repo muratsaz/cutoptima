@@ -1,0 +1,110 @@
+name: cutoptima
+
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: cutoptima-sqlserver
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: "Developer"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in .env (see .env.example)}"
+    ports:
+      - "${SQLSERVER_PORT:-1433}:1433"
+    volumes:
+      - cutoptima_sql_data:/var/opt/mssql
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "if [ -x /opt/mssql-tools18/bin/sqlcmd ]; then /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1'; else /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'SELECT 1'; fi",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+    networks:
+      - cutoptima-net
+
+  solver-service:
+    build:
+      context: ./solver-service
+      dockerfile: Dockerfile
+    container_name: cutoptima-solver
+    environment:
+      REQUIRE_API_KEY: "true"
+      SOLVER_API_KEY: "${SOLVER_API_KEY:?Set SOLVER_API_KEY in .env (see .env.example)}"
+      SOLVER_LOG_LEVEL: "${SOLVER_LOG_LEVEL:-INFO}"
+    expose:
+      - "8001"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - cutoptima-net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: cutoptima-backend
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+      solver-service:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
+      ASPNETCORE_URLS: "http://+:8080"
+      ConnectionStrings__DefaultConnection: "Server=sqlserver,1433;Database=CutOptimaDb;User Id=sa;Password=${MSSQL_SA_PASSWORD};TrustServerCertificate=True;"
+      Jwt__SecretKey: "${JWT_SECRET_KEY:?Set JWT_SECRET_KEY (min 32 chars) in .env (see .env.example)}"
+      Jwt__Issuer: "${JWT_ISSUER:-CutOptima.Api}"
+      Jwt__Audience: "${JWT_AUDIENCE:-CutOptima.Client}"
+      Jwt__AccessTokenMinutes: "${JWT_ACCESS_TOKEN_MINUTES:-30}"
+      Jwt__RefreshTokenDays: "${JWT_REFRESH_TOKEN_DAYS:-7}"
+      SolverService__BaseUrl: "http://solver-service:8001"
+      SolverService__ApiKey: "${SOLVER_API_KEY}"
+      SolverService__TimeoutSeconds: "${SOLVER_TIMEOUT_SECONDS:-30}"
+      SolverService__MaxRetries: "${SOLVER_MAX_RETRIES:-1}"
+      SolverService__MaxConcurrentRequests: "${SOLVER_MAX_CONCURRENT_REQUESTS:-4}"
+      SeedUsers__AdminPassword: "${SEED_ADMIN_PASSWORD:-}"
+      SeedUsers__PlannerPassword: "${SEED_PLANNER_PASSWORD:-}"
+      SeedUsers__OperatorPassword: "${SEED_OPERATOR_PASSWORD:-}"
+    ports:
+      - "${BACKEND_PORT:-5249}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    networks:
+      - cutoptima-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: cutoptima-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - cutoptima-net
+
+volumes:
+  cutoptima_sql_data:
+
+networks:
+  cutoptima-net:
+    driver: bridge
