@@ -195,4 +195,45 @@ describe('Phase 4 Plan Approval, Operator Completion & PDF UI', () => {
       expect.objectContaining({ method: 'POST' })
     );
   });
+
+  it('Planner can cancel an Approved plan via POST /cancel; Operator does not see Cancel button', async () => {
+    const approvedJob: CuttingJobDto = {
+      ...BASE_PARTIAL_JOB,
+      productionStatus: 'Approved',
+      reservations: [
+        {
+          id: 'res-1',
+          stockItemId: 's1',
+          stockCode: 'STK-BOPP-1600',
+          quantity: 2,
+          status: 'Reserved',
+          reservedAtUtc: '2026-12-21T12:05:00Z',
+          consumedAtUtc: null,
+        },
+      ],
+    };
+    const cancelledJob: CuttingJobDto = {
+      ...approvedJob,
+      productionStatus: 'Draft',
+      reservations: [],
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(cancelledJob), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { unmount } = render(<JobResultPanel job={approvedJob} userRole="Operator" />);
+    expect(screen.queryByRole('button', { name: /Onayı İptal Et/i })).not.toBeInTheDocument();
+    unmount();
+
+    const onUpdated = vi.fn();
+    render(<JobResultPanel job={approvedJob} userRole="Planner" onJobUpdated={onUpdated} />);
+    fireEvent.click(screen.getByRole('button', { name: /Onayı İptal Et/i }));
+    await waitFor(() => expect(onUpdated).toHaveBeenCalledWith(cancelledJob));
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/cutting-jobs/job-p4-1/cancel',
+      expect.objectContaining({ method: 'POST' })
+    );
+  });
 });

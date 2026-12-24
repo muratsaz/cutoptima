@@ -4,7 +4,7 @@ export type OptimizationMode = 'MinWaste' | 'MinSetups' | 'Balanced';
 export type CuttingJobStatus = 'Pending' | 'Running' | 'Completed' | 'Failed';
 export type ProductionStatus = 'Draft' | 'Approved' | 'Executed';
 export type StockReservationStatus = 'Reserved' | 'Consumed' | 'Released';
-export type StockMovementType = 'Reserved' | 'Consumed' | 'RemnantCreated';
+export type StockMovementType = 'Reserved' | 'Consumed' | 'RemnantCreated' | 'Released';
 export type UserRole = 'Admin' | 'Planner' | 'Operator';
 
 export type SolverOutcomeStatus =

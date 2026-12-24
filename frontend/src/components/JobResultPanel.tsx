@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, CheckSquare, FileDown, Info, ShieldCheck } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, CheckSquare, FileDown, Info, RotateCcw, ShieldCheck } from 'lucide-react';
 import { StatusBadge } from './StatusBadge';
 import { CuttingMap1D } from './CuttingMap1D';
 import { CuttingMap2D } from './CuttingMap2D';
@@ -20,7 +20,7 @@ const PRODUCTION_BADGE: Record<ProductionStatus, { label: string; cls: string }>
 };
 
 export const JobResultPanel: React.FC<JobResultPanelProps> = ({ job, userRole, onJobUpdated }) => {
-  const [busyAction, setBusyAction] = useState<'approve' | 'complete' | 'pdf' | null>(null);
+  const [busyAction, setBusyAction] = useState<'approve' | 'cancel' | 'complete' | 'pdf' | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
@@ -39,8 +39,26 @@ export const JobResultPanel: React.FC<JobResultPanelProps> = ({ job, userRole, o
     hasPatterns;
 
   const canCompleteNow = canCompletePlan(userRole) && prodStatus === 'Approved';
+  const canCancelNow = canApprovePlan(userRole) && prodStatus === 'Approved';
   const canDownloadPdfNow =
     canDownloadPdf(userRole) && (prodStatus === 'Approved' || prodStatus === 'Executed');
+
+  const handleCancelApproval = async () => {
+    setBusyAction('cancel');
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const updated = await apiRequest<CuttingJobDto>(`/api/cutting-jobs/${job.id}/cancel`, {
+        method: 'POST',
+      });
+      setActionSuccess('Plan onayı iptal edildi ve rezerve edilen stoklar kullanılabilir envantere iade edildi.');
+      onJobUpdated?.(updated);
+    } catch (err) {
+      setActionError(formatApiError(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const handleApprove = async () => {
     setBusyAction('approve');
@@ -127,6 +145,18 @@ export const JobResultPanel: React.FC<JobResultPanelProps> = ({ job, userRole, o
               >
                 <ShieldCheck className="w-4 h-4" />
                 {busyAction === 'approve' ? 'Onaylanıyor...' : 'Planı Onayla & Stok Rezerve Et'}
+              </button>
+            )}
+
+            {canCancelNow && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleCancelApproval()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 text-xs font-semibold"
+              >
+                <RotateCcw className="w-4 h-4" />
+                {busyAction === 'cancel' ? 'İptal Ediliyor...' : 'Onayı İptal Et'}
               </button>
             )}
 
