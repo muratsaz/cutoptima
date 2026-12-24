@@ -15,6 +15,7 @@ obj/
 *.suo
 .vs/
 TestResults/
+backend/.config/
 
 # Frontend / Node
 node_modules/
