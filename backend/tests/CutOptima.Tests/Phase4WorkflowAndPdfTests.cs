@@ -354,6 +354,61 @@ public sealed class Phase4WorkflowAndPdfTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Planner_CanCancelApprovedPlan_RestoresStockAndRecordsAuditMovements_ExecutedCannotCancel()
+    {
+        var plannerClient = _factory.CreateClient();
+        await _factory.LoginAsync(plannerClient, "planner", CutOptimaWebApplicationFactory.PlannerPassword);
+        var operatorClient = _factory.CreateClient();
+        await _factory.LoginAsync(operatorClient, "operator", CutOptimaWebApplicationFactory.OperatorPassword);
+
+        var machines = await plannerClient.GetFromJsonAsync<List<MachineProfileDto>>("/api/machine-profiles", CutOptimaWebApplicationFactory.JsonOpts);
+        var stocks = await plannerClient.GetFromJsonAsync<List<StockItemDto>>("/api/stocks", CutOptimaWebApplicationFactory.JsonOpts);
+        var orders = await plannerClient.GetFromJsonAsync<List<OrderDto>>("/api/orders", CutOptimaWebApplicationFactory.JsonOpts);
+
+        var machine2D = Assert.Single(machines!, m => m.Code == "MCH-GUIL-01");
+        var stock2D = Assert.Single(stocks!, s => s.Code == "STK-MDF-2800x2100");
+        var order2D = Assert.Single(orders!, o => o.OrderNumber == "ORD-2D-001");
+        var initialQty = stock2D.Quantity;
+
+        var job = await (await plannerClient.PostAsJsonAsync("/api/cutting-jobs/optimize",
+            new RunOptimizationRequest(machine2D.Id, [stock2D.Id], [order2D.Id], OptimizationMode.MinWaste, 10m)))
+            .Content.ReadFromJsonAsync<CuttingJobDto>(CutOptimaWebApplicationFactory.JsonOpts);
+
+        // Approve -> stock decreases
+        var appResp = await plannerClient.PostAsync($"/api/cutting-jobs/{job!.Id}/approve", null);
+        Assert.Equal(HttpStatusCode.OK, appResp.StatusCode);
+        var qtyAfterApprove = (await plannerClient.GetFromJsonAsync<StockItemDto>($"/api/stocks/{stock2D.Id}", CutOptimaWebApplicationFactory.JsonOpts))!.Quantity;
+        Assert.Equal(initialQty - job.TotalStockUsed, qtyAfterApprove);
+
+        // Operator cannot cancel (403)
+        var opCancel = await operatorClient.PostAsync($"/api/cutting-jobs/{job.Id}/cancel", null);
+        Assert.Equal(HttpStatusCode.Forbidden, opCancel.StatusCode);
+
+        // Planner cancels -> Draft, stock restored, Reserved + Released audit movements visible
+        var cancelResp = await plannerClient.PostAsync($"/api/cutting-jobs/{job.Id}/cancel", null);
+        Assert.Equal(HttpStatusCode.OK, cancelResp.StatusCode);
+        var cancelled = await cancelResp.Content.ReadFromJsonAsync<CuttingJobDto>(CutOptimaWebApplicationFactory.JsonOpts);
+        Assert.Equal(ProductionStatus.Draft, cancelled!.ProductionStatus);
+        Assert.Empty(cancelled.Reservations!);
+
+        var qtyAfterCancel = (await plannerClient.GetFromJsonAsync<StockItemDto>($"/api/stocks/{stock2D.Id}", CutOptimaWebApplicationFactory.JsonOpts))!.Quantity;
+        Assert.Equal(initialQty, qtyAfterCancel);
+
+        var jobMovements = await plannerClient.GetFromJsonAsync<List<StockMovementDto>>($"/api/cutting-jobs/{job.Id}/movements", CutOptimaWebApplicationFactory.JsonOpts);
+        Assert.Contains(jobMovements!, m => m.MovementType == StockMovementType.Reserved);
+        Assert.Contains(jobMovements!, m => m.MovementType == StockMovementType.Released);
+
+        var stockMovements = await plannerClient.GetFromJsonAsync<List<StockMovementDto>>($"/api/stocks/{stock2D.Id}/movements", CutOptimaWebApplicationFactory.JsonOpts);
+        Assert.Contains(stockMovements!, m => m.MovementType == StockMovementType.Released);
+
+        // Re-approve & complete -> Executed cannot be cancelled (409 Conflict)
+        Assert.Equal(HttpStatusCode.OK, (await plannerClient.PostAsync($"/api/cutting-jobs/{job.Id}/approve", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await operatorClient.PostAsync($"/api/cutting-jobs/{job.Id}/complete", null)).StatusCode);
+        var cancelExecuted = await plannerClient.PostAsync($"/api/cutting-jobs/{job.Id}/cancel", null);
+        Assert.Equal(HttpStatusCode.Conflict, cancelExecuted.StatusCode);
+    }
+
+    [Fact]
     public void QuestPdfGenerator_ComputesSubSheetBoundsCorrectly_AndRendersTurkishMultiPagePdf()
     {
         var steps = new List<QuestPdfCutSheetGenerator.CutStep2D>
