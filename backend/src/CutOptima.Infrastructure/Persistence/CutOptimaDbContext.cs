@@ -51,6 +51,17 @@ public sealed class CutOptimaDbContext(DbContextOptions<CutOptimaDbContext> opti
                     .SetProperty(j => j.UpdatedAtUtc, nowUtc), cancellationToken);
         }
 
+        if (nextStatus == ProductionStatus.Draft)
+        {
+            return CuttingJobs
+                .Where(j => j.Id == jobId && j.ProductionStatus == expectedCurrent)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(j => j.ProductionStatus, nextStatus)
+                    .SetProperty(j => j.ApprovedByUserId, (Guid?)null)
+                    .SetProperty(j => j.ApprovedAtUtc, (DateTime?)null)
+                    .SetProperty(j => j.UpdatedAtUtc, nowUtc), cancellationToken);
+        }
+
         return CuttingJobs
             .Where(j => j.Id == jobId && j.ProductionStatus == expectedCurrent)
             .ExecuteUpdateAsync(setters => setters
@@ -71,6 +82,18 @@ public sealed class CutOptimaDbContext(DbContextOptions<CutOptimaDbContext> opti
                         && s.Quantity >= requiredQuantity)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(s => s.Quantity, s => s.Quantity - requiredQuantity)
+                .SetProperty(s => s.UpdatedAtUtc, nowUtc), cancellationToken);
+
+    public Task<int> TryIncrementAvailableStockAsync(
+        Guid stockItemId,
+        int releaseQuantity,
+        DateTime nowUtc,
+        CancellationToken cancellationToken = default) =>
+        StockItems
+            .Where(s => s.Id == stockItemId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(s => s.Quantity, s => s.Quantity + releaseQuantity)
+                .SetProperty(s => s.Status, StockStatus.Available)
                 .SetProperty(s => s.UpdatedAtUtc, nowUtc), cancellationToken);
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)

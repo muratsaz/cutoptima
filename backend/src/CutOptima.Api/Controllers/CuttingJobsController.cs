@@ -46,6 +46,19 @@ public sealed class CuttingJobsController(
         return Ok(await service.ApproveAsync(id, userId, ct));
     }
 
+    [HttpPost("{id:guid}/cancel")]
+    [Authorize(Roles = "Admin,Planner")]
+    public async Task<ActionResult<CuttingJobDto>> CancelApproval(Guid id, CancellationToken ct)
+    {
+        var userId = GetUserIdOrThrow();
+        return Ok(await service.CancelApprovalAsync(id, userId, ct));
+    }
+
+    [HttpGet("{id:guid}/movements")]
+    [Authorize(Roles = "Admin,Planner,Operator")]
+    public async Task<ActionResult<List<StockMovementDto>>> GetMovements(Guid id, CancellationToken ct) =>
+        Ok(await service.GetMovementsByJobIdAsync(id, ct));
+
     [HttpPost("{id:guid}/complete")]
     [Authorize(Roles = "Admin,Operator")]
     public async Task<ActionResult<CuttingJobDto>> Complete(Guid id, CancellationToken ct)

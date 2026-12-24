@@ -40,5 +40,11 @@ public interface IApplicationDbContext
         DateTime nowUtc,
         CancellationToken cancellationToken = default);
 
+    Task<int> TryIncrementAvailableStockAsync(
+        Guid stockItemId,
+        int releaseQuantity,
+        DateTime nowUtc,
+        CancellationToken cancellationToken = default);
+
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
 }

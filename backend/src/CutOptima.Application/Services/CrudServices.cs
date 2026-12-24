@@ -220,6 +220,29 @@ public sealed class StockService(IApplicationDbContext db)
         await db.SaveChangesAsync(ct);
     }
 
+    public async Task<List<StockMovementDto>> GetMovementsAsync(Guid stockItemId, CancellationToken ct = default)
+    {
+        if (!await db.StockItems.AsNoTracking().AnyAsync(s => s.Id == stockItemId, ct))
+            throw new NotFoundException($"StockItem '{stockItemId}' not found.");
+
+        var list = await db.StockMovements.AsNoTracking()
+            .Include(m => m.StockItem)
+            .Where(m => m.StockItemId == stockItemId)
+            .OrderByDescending(m => m.OccurredAtUtc)
+            .ToListAsync(ct);
+
+        return list.Select(m => new StockMovementDto(
+            m.Id,
+            m.StockItemId,
+            m.StockItem?.Code ?? string.Empty,
+            m.MovementType,
+            m.Quantity,
+            m.SourceStockItemId,
+            m.PerformedByUserId,
+            m.Notes,
+            m.OccurredAtUtc)).ToList();
+    }
+
     private static StockItemDto Map(StockItem s) => new(
         s.Id, s.Code, s.MaterialTypeId, s.MaterialType?.Name ?? string.Empty,
         s.Mode, s.WidthMm, s.HeightMm, s.RollLengthM, s.Quantity, s.UnitCost, s.IsRemnant, s.Status,

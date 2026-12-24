@@ -287,6 +287,87 @@ public sealed class CuttingJobService(
         return ($"{job.JobNumber}-CutSheet.pdf", bytes);
     }
 
+    public async Task<List<StockMovementDto>> GetMovementsByJobIdAsync(Guid jobId, CancellationToken ct = default)
+    {
+        if (!await db.CuttingJobs.AsNoTracking().AnyAsync(j => j.Id == jobId, ct))
+            throw new NotFoundException($"CuttingJob '{jobId}' not found.");
+
+        var list = await db.StockMovements.AsNoTracking()
+            .Include(m => m.StockItem)
+            .Where(m => m.CuttingJobId == jobId)
+            .OrderBy(m => m.OccurredAtUtc)
+            .ToListAsync(ct);
+
+        return list.Select(m => new StockMovementDto(
+            m.Id,
+            m.StockItemId,
+            m.StockItem?.Code ?? string.Empty,
+            m.MovementType,
+            m.Quantity,
+            m.SourceStockItemId,
+            m.PerformedByUserId,
+            m.Notes,
+            m.OccurredAtUtc)).ToList();
+    }
+
+    public async Task<CuttingJobDto> CancelApprovalAsync(Guid jobId, Guid userId, CancellationToken ct = default)
+    {
+        var job = await db.CuttingJobs.AsNoTracking()
+            .FirstOrDefaultAsync(j => j.Id == jobId, ct)
+            ?? throw new NotFoundException($"CuttingJob '{jobId}' not found.");
+
+        if (job.ProductionStatus == ProductionStatus.Draft)
+            throw new BadRequestException($"CuttingJob '{job.JobNumber}' is not approved and has no active reservation to cancel.");
+
+        if (job.ProductionStatus == ProductionStatus.Executed)
+            throw new ConflictException($"CuttingJob '{job.JobNumber}' is already executed and cannot be cancelled.");
+
+        var nowUtc = DateTime.UtcNow;
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            // 1. Atomic state transition: Approved -> Draft
+            var transitioned = await db.TryTransitionProductionStatusAsync(
+                jobId, ProductionStatus.Approved, ProductionStatus.Draft, userId, nowUtc, ct);
+            if (transitioned == 0)
+                throw new ConflictException($"CuttingJob '{job.JobNumber}' is no longer in Approved state.");
+
+            // 2. Restore reserved stock quantities atomically in deterministic order
+            var reservations = await db.StockReservations
+                .Include(r => r.StockItem)
+                .Where(r => r.CuttingJobId == jobId && r.Status == StockReservationStatus.Reserved)
+                .OrderBy(r => r.StockItemId)
+                .ToListAsync(ct);
+
+            foreach (var r in reservations)
+            {
+                await db.TryIncrementAvailableStockAsync(r.StockItemId, r.Quantity, nowUtc, ct);
+                db.StockMovements.Add(new StockMovement
+                {
+                    CuttingJobId = jobId,
+                    StockItemId = r.StockItemId,
+                    MovementType = StockMovementType.Released,
+                    Quantity = r.Quantity,
+                    PerformedByUserId = userId,
+                    Notes = $"Approval cancelled for {job.JobNumber}; released {r.Quantity} unit(s) back to {r.StockItem?.Code ?? r.StockItemId.ToString()}.",
+                    OccurredAtUtc = nowUtc
+                });
+            }
+
+            db.StockReservations.RemoveRange(reservations);
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+
+        return await GetByIdAsync(jobId, ct);
+    }
+
     private sealed record RemnantSpec(
         Guid SourceStockItemId,
         string SourceStockCode,

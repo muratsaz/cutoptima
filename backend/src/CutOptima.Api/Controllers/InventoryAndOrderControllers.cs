@@ -28,6 +28,11 @@ public sealed class StocksController(
     public async Task<ActionResult<StockItemDto>> GetById(Guid id, CancellationToken ct) =>
         Ok(await service.GetByIdAsync(id, ct));
 
+    [HttpGet("{id:guid}/movements")]
+    [Authorize(Roles = "Admin,Planner,Operator")]
+    public async Task<ActionResult<List<StockMovementDto>>> GetMovements(Guid id, CancellationToken ct) =>
+        Ok(await service.GetMovementsAsync(id, ct));
+
     [HttpPost]
     [Authorize(Roles = "Admin,Planner")]
     public async Task<ActionResult<StockItemDto>> Create([FromBody] CreateStockItemRequest req, CancellationToken ct)

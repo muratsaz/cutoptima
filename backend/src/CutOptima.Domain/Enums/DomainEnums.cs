@@ -46,7 +46,8 @@ public enum StockMovementType
 {
     Reserved = 1,
     Consumed = 2,
-    RemnantCreated = 3
+    RemnantCreated = 3,
+    Released = 4
 }
 
 public enum SolverOutcomeStatus
