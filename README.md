@@ -1,5 +1,7 @@
 # CutOptima — Industrial 1D Roll Slitting & 2D Guillotine Cutting Optimization Platform
 
+[![CutOptima CI](https://github.com/muratsaz/cutoptima/actions/workflows/ci.yml/badge.svg)](https://github.com/muratsaz/cutoptima/actions/workflows/ci.yml)
+
 **CutOptima**, ambalaj, tekstil, kağıt, cam, metal ve ahşap fabrikalarındaki iki temel endüstriyel kesim problemini (**1D Rulo Dilimleme** ve **2D Levha Giyotin Kesimi**) gerçek saha kısıtlarıyla tek kurumsal platformda çözen, fire ve maliyeti minimize eden, stok/artık (remnant) geri kazanımı ve vektörel operatör üretim emri (PDF) sunan tam yığın (full-stack) optimizasyon sistemidir.
 
 ---
@@ -33,9 +35,11 @@ flowchart TB
 ### 2. Kurumsal Backend API (`/backend` — .NET 8 Clean Architecture + MS SQL Server)
 - **Katmanlar:** `CutOptima.Domain`, `CutOptima.Application`, `CutOptima.Infrastructure`, `CutOptima.Api`.
 - **Güvenlik & RBAC:** JWT Access + atomik tek kullanımlık Refresh Token rotasyonu (`Admin`, `Planner`, `Operator`), RFC 7807 `ProblemDetails`, FluentValidation, Serilog, Swagger/OpenAPI ve `/health`.
-- **Üretim İş Akışı & Atomik Stok Yönetimi (`Draft → Approved → Executed`):**
+- **Üretim İş Akışı & Atomik Stok Yönetimi (`Draft → Approved ⇄ Draft → Executed`):**
   - **Plan Onayı (`POST /api/cutting-jobs/{id}/approve`):** Tek SQL Server işlemi içinde kullanılabilir stoğu koşullu olarak düşer ve `StockReservation` + `StockMovement` oluşturur; eşzamanlı onaylar stoğu asla eksiye düşürmez.
+  - **Onay İptali / Stok İadesi (`POST /api/cutting-jobs/{id}/cancel`):** Henüz kesilmemiş (`Approved`) bir planın onayını atomik olarak iptal eder, rezerve edilen stok miktarını kullanılabilir envantere iade eder ve `Released` hareket kaydı yazar (`Executed` işler iptal edilemez — `409 Conflict`).
   - **Operatör Tamamlama (`POST /api/cutting-jobs/{id}/complete`):** Rezervasyonu tüketime çevirir ve kesimde fiziksel olarak oluşan 1D/2D kullanılabilir artıkları kaynak iş ve ana stok izlenebilirliği (`SourceCuttingJobId`, `SourceStockItemId`) ile envantere geri ekler.
+  - **Stok Hareket Denetim Uçları:** `GET /api/cutting-jobs/{id}/movements` ve `GET /api/stocks/{id}/movements` ile tüm `Reserved`, `Released`, `Consumed` ve `RemnantCreated` kayıtları izlenebilir.
 - **Vektörel Üretim Emri (`GET /api/cutting-jobs/{id}/pdf`):** `QuestPDF` ile çok sayfalı, Türkçe karakter destekli, 1D bıçak konumları + tekrar sayıları ve 2D alt-levha sınırlı giyotin kesim çizimlerini içeren vektörel PDF kesim reçetesi.
 
 ### 3. Planlama & Operatör Arayüzü (`/frontend` — React + TypeScript + Tailwind)
@@ -51,9 +55,9 @@ flowchart TB
 | Malzeme & Makine Profili CRUD | ✅ | Okuma | Okuma |
 | Stok, Artık & Sipariş CRUD + CSV/XLSX Yükleme | ✅ | ✅ | Okuma |
 | Optimizasyon Çalıştırma (`POST /optimize`) | ✅ | ✅ | ❌ |
-| Plan Onayı & Stok Rezervasyonu (`POST /approve`) | ✅ | ✅ | ❌ |
+| Plan Onayı & İptali (`POST /approve`, `/cancel`) | ✅ | ✅ | ❌ |
 | Operatör Tamamlama & Artık Geri Kazanımı (`POST /complete`) | ✅ | ❌ | ✅ |
-| Onaylı Üretim Emri PDF İndirme (`GET /pdf`) | ✅ | ✅ | ✅ |
+| Onaylı Üretim Emri PDF İndirme (`GET /pdf`) & Hareket Denetimi | ✅ | ✅ | ✅ |
 
 ---
 
@@ -104,7 +108,13 @@ npm run build
 
 ---
 
+## Örnek Toplu Yükleme Şablonları & CI/CD
+- Örnek fabrika CSV şablonları: [docs/templates/sample-stocks-1d-2d.csv](docs/templates/sample-stocks-1d-2d.csv) ve [docs/templates/sample-orders-1d-2d.csv](docs/templates/sample-orders-1d-2d.csv).
+- Sürekli Entegrasyon (GitHub Actions): [.github/workflows/ci.yml](.github/workflows/ci.yml) her `push` / `pull_request` üzerinde Python `pytest`, .NET 8 Release build, React `typecheck` + `Vitest` + `vite build` + `npm audit --omit=dev` ve `docker compose config` doğrulamasını çalıştırır.
+
+---
+
 ## Doğrulanmış Test Kapsamı
 - **Python Optimizasyon Motoru (`pytest`):** 34/34 test geçti (1D bıçak/kerf/setup/rulo boyu, 2D giyotin/kerf/lif yönü/artık, bağımsız doğrulayıcı, 50 ms toplam bütçe regresyonları).
-- **.NET 8 Backend (`xUnit` + Gerçek SQL Server + Canlı Solver):** 27/27 test geçti (Migration & idempotent seed, JWT/RBAC, atomik refresh rotasyonu, eşzamanlı stok rezervasyonu, kontrollü rollback, QuestPDF 1D/2D çok sayfalı çıktı).
-- **React Frontend (`Vitest` + TypeScript + Vite Build):** 15/15 test geçti, 0 TypeScript hatası, `npm audit --omit=dev` 0 güvenlik açığı.
+- **.NET 8 Backend (`xUnit` + Gerçek SQL Server + Canlı Solver):** 28/28 test geçti (Migration & idempotent seed, JWT/RBAC, atomik refresh rotasyonu, eşzamanlı stok rezervasyonu, onay iptali & stok iadesi, hareket denetimi, kontrollü rollback, QuestPDF 1D/2D çok sayfalı çıktı).
+- **React Frontend (`Vitest` + TypeScript + Vite Build):** 16/16 test geçti, 0 TypeScript hatası, `npm audit --omit=dev` 0 güvenlik açığı.
