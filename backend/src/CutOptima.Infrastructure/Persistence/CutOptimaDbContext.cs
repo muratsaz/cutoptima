@@ -71,6 +71,14 @@ public sealed class CutOptimaDbContext(DbContextOptions<CutOptimaDbContext> opti
                 .SetProperty(j => j.UpdatedAtUtc, nowUtc), cancellationToken);
     }
 
+    public Task<StockItem?> GetStockItemForUpdateAsync(
+        Guid stockItemId,
+        CancellationToken cancellationToken = default) =>
+        StockItems
+            .FromSqlInterpolated($"SELECT * FROM [StockItems] WITH (UPDLOCK, ROWLOCK) WHERE [Id] = {stockItemId}")
+            .Include(s => s.MaterialType)
+            .FirstOrDefaultAsync(cancellationToken);
+
     public Task<int> TryDecrementAvailableStockAsync(
         Guid stockItemId,
         int requiredQuantity,

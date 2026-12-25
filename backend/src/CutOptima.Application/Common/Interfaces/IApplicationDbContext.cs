@@ -34,6 +34,10 @@ public interface IApplicationDbContext
         DateTime nowUtc,
         CancellationToken cancellationToken = default);
 
+    Task<StockItem?> GetStockItemForUpdateAsync(
+        Guid stockItemId,
+        CancellationToken cancellationToken = default);
+
     Task<int> TryDecrementAvailableStockAsync(
         Guid stockItemId,
         int requiredQuantity,

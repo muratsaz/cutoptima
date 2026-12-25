@@ -191,25 +191,56 @@ public sealed class StockService(IApplicationDbContext db)
 
     public async Task<StockItemDto> UpdateAsync(Guid id, UpdateStockItemRequest req, CancellationToken ct = default)
     {
-        var entity = await db.StockItems.Include(x => x.MaterialType).FirstOrDefaultAsync(x => x.Id == id, ct)
-            ?? throw new NotFoundException($"StockItem '{id}' not found.");
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            // Acquire SQL Server UPDLOCK/ROWLOCK so concurrent ApproveAsync cannot race with dimension/status edits
+            var entity = await db.GetStockItemForUpdateAsync(id, ct)
+                ?? throw new NotFoundException($"StockItem '{id}' not found.");
 
-        if (entity.Mode == CuttingMode.Roll1D && (!req.RollLengthM.HasValue || req.HeightMm.HasValue))
-            throw new BadRequestException("1D roll stock requires RollLengthM and must have HeightMm = null.");
-        if (entity.Mode == CuttingMode.Sheet2D && (!req.HeightMm.HasValue || req.RollLengthM.HasValue))
-            throw new BadRequestException("2D sheet stock requires HeightMm and must have RollLengthM = null.");
+            if (entity.Mode == CuttingMode.Roll1D && (!req.RollLengthM.HasValue || req.HeightMm.HasValue))
+                throw new BadRequestException("1D roll stock requires RollLengthM and must have HeightMm = null.");
+            if (entity.Mode == CuttingMode.Sheet2D && (!req.HeightMm.HasValue || req.RollLengthM.HasValue))
+                throw new BadRequestException("2D sheet stock requires HeightMm and must have RollLengthM = null.");
 
-        entity.WidthMm = req.WidthMm;
-        entity.HeightMm = req.HeightMm;
-        entity.RollLengthM = req.RollLengthM;
-        entity.Quantity = req.Quantity;
-        entity.UnitCost = req.UnitCost;
-        entity.IsRemnant = req.IsRemnant;
-        entity.Status = req.Status;
-        entity.UpdatedAtUtc = DateTime.UtcNow;
+            var hasActiveReservation = await db.StockReservations.AsNoTracking()
+                .AnyAsync(r => r.StockItemId == id && r.Status == StockReservationStatus.Reserved, ct);
 
-        await db.SaveChangesAsync(ct);
-        return Map(entity);
+            if (hasActiveReservation)
+            {
+                var widthChanged = Math.Abs(entity.WidthMm - req.WidthMm) > 0.001m;
+                var heightChanged = Math.Abs((entity.HeightMm ?? 0m) - (req.HeightMm ?? 0m)) > 0.001m
+                    || entity.HeightMm.HasValue != req.HeightMm.HasValue;
+                var lengthChanged = Math.Abs((entity.RollLengthM ?? 0m) - (req.RollLengthM ?? 0m)) > 0.001m
+                    || entity.RollLengthM.HasValue != req.RollLengthM.HasValue;
+                var statusIncompatible = req.Status != StockStatus.Available;
+                var remnantFlagChanged = entity.IsRemnant != req.IsRemnant;
+
+                if (widthChanged || heightChanged || lengthChanged || statusIncompatible || remnantFlagChanged)
+                {
+                    throw new ConflictException(
+                        $"Stock '{entity.Code}' has active reserved cutting plan(s); physical dimensions, remnant flag, and non-Available status cannot be modified until reservations are completed or cancelled.");
+                }
+            }
+
+            entity.WidthMm = req.WidthMm;
+            entity.HeightMm = req.HeightMm;
+            entity.RollLengthM = req.RollLengthM;
+            entity.Quantity = req.Quantity;
+            entity.UnitCost = req.UnitCost;
+            entity.IsRemnant = req.IsRemnant;
+            entity.Status = req.Status;
+            entity.UpdatedAtUtc = DateTime.UtcNow;
+
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            return Map(entity);
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
     }
 
     public async Task DeleteAsync(Guid id, CancellationToken ct = default)

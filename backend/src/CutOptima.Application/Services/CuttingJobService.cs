@@ -97,22 +97,16 @@ public sealed class CuttingJobService(
             if (transitioned == 0)
                 throw new ConflictException($"CuttingJob '{job.JobNumber}' was already approved or executed.");
 
-            // 2. Verify compatibility & atomically reserve each required stock item
+            // 2. Lock each required stock row (UPDLOCK/ROWLOCK), verify compatibility & atomically reserve
             foreach (var item in requiredByStock)
             {
-                var stock = await db.StockItems.AsNoTracking()
-                    .FirstOrDefaultAsync(s => s.Id == item.StockItemId, ct)
+                var stock = await db.GetStockItemForUpdateAsync(item.StockItemId, ct)
                     ?? throw new ConflictException($"StockItem '{item.SamplePattern.StockCode}' no longer exists.");
 
                 if (stock.Mode != job.Mode || stock.Status != StockStatus.Available)
                     throw new ConflictException($"Stock '{stock.Code}' is no longer Available for mode {job.Mode}.");
 
-                var widthMatches = Math.Abs(stock.WidthMm - item.SamplePattern.StockWidthMm) <= 0.001m;
-                var dimMatches = job.Mode == CuttingMode.Roll1D
-                    ? widthMatches && Math.Abs((stock.RollLengthM ?? 0m) - (item.SamplePattern.StockLengthM ?? 0m)) <= 0.001m
-                    : widthMatches && Math.Abs((stock.HeightMm ?? 0m) - (item.SamplePattern.StockHeightMm ?? 0m)) <= 0.001m;
-
-                if (!dimMatches)
+                if (!StockMatchesPattern(job.Mode, stock, item.SamplePattern))
                     throw new ConflictException($"Stock '{stock.Code}' dimensions no longer match the saved cutting plan.");
 
                 var decremented = await db.TryDecrementAvailableStockAsync(item.StockItemId, item.RequiredQty, nowUtc, ct);
@@ -177,7 +171,33 @@ public sealed class CuttingJobService(
             if (transitioned == 0)
                 throw new ConflictException($"CuttingJob '{job.JobNumber}' is already completed or no longer approved.");
 
-            // 2. Convert reservations from Reserved -> Consumed
+            // 2. Re-verify source stocks with row locks BEFORE consuming or generating remnants
+            var sourceStockIds = job.Patterns
+                .Where(p => p.StockItemId.HasValue)
+                .Select(p => p.StockItemId!.Value)
+                .Distinct()
+                .OrderBy(id => id)
+                .ToList();
+
+            var sourceStocks = new Dictionary<Guid, StockItem>();
+            foreach (var stockId in sourceStockIds)
+            {
+                var lockedStock = await db.GetStockItemForUpdateAsync(stockId, ct)
+                    ?? throw new ConflictException($"Source StockItem '{stockId}' no longer exists; completion aborted.");
+                sourceStocks[stockId] = lockedStock;
+            }
+
+            foreach (var p in job.Patterns)
+            {
+                if (!p.StockItemId.HasValue || !sourceStocks.TryGetValue(p.StockItemId.Value, out var src))
+                    throw new ConflictException($"Pattern #{p.PatternIndex} references missing StockItem '{p.StockCode}'; completion aborted.");
+
+                if (src.Mode != job.Mode || !StockMatchesPattern(job.Mode, src, p))
+                    throw new ConflictException(
+                        $"Source stock '{src.Code}' physical dimensions no longer match saved pattern #{p.PatternIndex}; completion aborted with no consumption or remnant creation.");
+            }
+
+            // 3. Convert reservations from Reserved -> Consumed
             var reservations = await db.StockReservations
                 .Include(r => r.StockItem)
                 .Where(r => r.CuttingJobId == jobId)
@@ -204,17 +224,7 @@ public sealed class CuttingJobService(
                 });
             }
 
-            // 3. Recover physical reusable remnants into inventory as Available StockItems
-            var sourceStockIds = job.Patterns
-                .Where(p => p.StockItemId.HasValue)
-                .Select(p => p.StockItemId!.Value)
-                .Distinct()
-                .ToList();
-
-            var sourceStocks = await db.StockItems.AsNoTracking()
-                .Where(s => sourceStockIds.Contains(s.Id))
-                .ToDictionaryAsync(s => s.Id, ct);
-
+            // 4. Recover physical reusable remnants into inventory as Available StockItems
             var remnantGroups = ExtractRemnantGroups(job, sourceStocks);
             var jobTag = job.JobNumber.Length >= 6 ? job.JobNumber[^6..] : job.JobNumber;
             var seq = 1;
@@ -366,6 +376,14 @@ public sealed class CuttingJobService(
         }
 
         return await GetByIdAsync(jobId, ct);
+    }
+
+    private static bool StockMatchesPattern(CuttingMode mode, StockItem stock, CuttingPattern pattern)
+    {
+        var widthMatches = Math.Abs(stock.WidthMm - pattern.StockWidthMm) <= 0.001m;
+        return mode == CuttingMode.Roll1D
+            ? widthMatches && Math.Abs((stock.RollLengthM ?? 0m) - (pattern.StockLengthM ?? 0m)) <= 0.001m
+            : widthMatches && Math.Abs((stock.HeightMm ?? 0m) - (pattern.StockHeightMm ?? 0m)) <= 0.001m;
     }
 
     private sealed record RemnantSpec(
