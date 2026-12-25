@@ -104,13 +104,28 @@ app.UseAuthorization();
 
 app.MapGet("/health", async (CutOptimaDbContext db, CancellationToken ct) =>
 {
-    var dbOk = await db.Database.CanConnectAsync(ct);
-    return Results.Ok(new
+    bool dbOk;
+    try
     {
-        status = dbOk ? "healthy" : "degraded",
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+        dbOk = await db.Database.CanConnectAsync(timeoutCts.Token);
+    }
+    catch
+    {
+        dbOk = false;
+    }
+
+    var payload = new
+    {
+        status = dbOk ? "healthy" : "unhealthy",
         service = "CutOptima.Api",
         database = dbOk ? "connected" : "unreachable"
-    });
+    };
+
+    return dbOk
+        ? Results.Ok(payload)
+        : Results.Json(payload, statusCode: StatusCodes.Status503ServiceUnavailable);
 }).AllowAnonymous();
 
 app.MapControllers();
