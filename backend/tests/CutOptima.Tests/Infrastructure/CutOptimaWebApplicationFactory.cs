@@ -27,8 +27,39 @@ public sealed class CutOptimaWebApplicationFactory : WebApplicationFactory<Progr
     public const string SolverApiKey = "test-solver-api-key-12345";
 
     public string DatabaseName { get; } = $"CutOptima_Test_{Guid.NewGuid():N}";
-    public string ConnectionString =>
-        $"Server=localhost;Database={DatabaseName};Trusted_Connection=True;TrustServerCertificate=True;";
+    public string? CustomConnectionString { get; set; }
+
+    public string ConnectionString
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(CustomConnectionString))
+                return CustomConnectionString;
+
+            var template = Environment.GetEnvironmentVariable("CUTOPTIMA_TEST_SQL_CONNECTION_TEMPLATE");
+            if (!string.IsNullOrWhiteSpace(template))
+                return template.Replace("{DB}", DatabaseName, StringComparison.OrdinalIgnoreCase);
+
+            return $"Server=localhost;Database={DatabaseName};Trusted_Connection=True;TrustServerCertificate=True;";
+        }
+    }
+
+    public static string ResolveTestPythonExecutable(string solverDir)
+    {
+        var envPy = Environment.GetEnvironmentVariable("CUTOPTIMA_TEST_PYTHON_EXE");
+        if (!string.IsNullOrWhiteSpace(envPy))
+            return envPy;
+
+        var winVenv = Path.Combine(solverDir, ".venv", "Scripts", "python.exe");
+        if (File.Exists(winVenv))
+            return winVenv;
+
+        var unixVenv = Path.Combine(solverDir, ".venv", "bin", "python");
+        if (File.Exists(unixVenv))
+            return unixVenv;
+
+        return OperatingSystem.IsWindows() ? "python" : "python3";
+    }
 
     public string SolverBaseUrl { get; set; } = "http://127.0.0.1:8001";
     public int SolverTimeoutSeconds { get; set; } = 15;

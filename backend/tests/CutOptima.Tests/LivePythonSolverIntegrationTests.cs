@@ -26,7 +26,7 @@ public sealed class LivePythonSolverIntegrationTests : IAsyncLifetime
         _port = GetFreePort();
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
         var solverDir = Path.Combine(repoRoot, "solver-service");
-        var pythonExe = Path.Combine(solverDir, ".venv", "Scripts", "python.exe");
+        var pythonExe = CutOptimaWebApplicationFactory.ResolveTestPythonExecutable(solverDir);
 
         var psi = new ProcessStartInfo
         {

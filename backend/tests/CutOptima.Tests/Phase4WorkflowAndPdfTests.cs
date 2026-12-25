@@ -22,6 +22,7 @@ public sealed class Phase4WorkflowAndPdfTests : IAsyncLifetime
     private Process? _solverProcess;
     private CutOptimaWebApplicationFactory _factory = null!;
     private int _port;
+    private string? _ownedTempArtifactDir;
 
     private static int GetFreePort()
     {
@@ -35,7 +36,7 @@ public sealed class Phase4WorkflowAndPdfTests : IAsyncLifetime
         _port = GetFreePort();
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
         var solverDir = Path.Combine(repoRoot, "solver-service");
-        var pythonExe = Path.Combine(solverDir, ".venv", "Scripts", "python.exe");
+        var pythonExe = CutOptimaWebApplicationFactory.ResolveTestPythonExecutable(solverDir);
 
         var psi = new ProcessStartInfo
         {
@@ -82,6 +83,10 @@ public sealed class Phase4WorkflowAndPdfTests : IAsyncLifetime
         {
             try { _solverProcess.Kill(entireProcessTree: true); } catch { }
             _solverProcess.Dispose();
+        }
+        if (!string.IsNullOrWhiteSpace(_ownedTempArtifactDir) && Directory.Exists(_ownedTempArtifactDir))
+        {
+            try { Directory.Delete(_ownedTempArtifactDir, recursive: true); } catch { }
         }
     }
 
@@ -180,13 +185,25 @@ public sealed class Phase4WorkflowAndPdfTests : IAsyncLifetime
         Assert.StartsWith("%PDF-", Encoding.ASCII.GetString(pdf2DBytes, 0, 5));
         Assert.True(CountPdfPages(pdf2DBytes) >= 1 + job2D.Patterns.Count);
 
-        // Save sample PDFs to scratch folder for inspection
-        var scratchDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".gemini", "antigravity", "brain", "9eed91e5-e40f-4670-87f9-10e80fddd579", "scratch");
-        Directory.CreateDirectory(scratchDir);
-        await File.WriteAllBytesAsync(Path.Combine(scratchDir, "sample-1d-cutsheet.pdf"), pdf1DBytes);
-        await File.WriteAllBytesAsync(Path.Combine(scratchDir, "sample-2d-cutsheet.pdf"), pdf2DBytes);
+        // Save sample PDFs to configured CI artifact directory OR an isolated per-run temp directory (never user profile)
+        var configuredArtifactDir = Environment.GetEnvironmentVariable("CUTOPTIMA_TEST_ARTIFACT_DIR");
+        string pdfOutDir;
+        if (!string.IsNullOrWhiteSpace(configuredArtifactDir))
+        {
+            pdfOutDir = configuredArtifactDir;
+        }
+        else
+        {
+            _ownedTempArtifactDir = Path.Combine(Path.GetTempPath(), "cutoptima-test-pdfs", Guid.NewGuid().ToString("N"));
+            pdfOutDir = _ownedTempArtifactDir;
+        }
+        Directory.CreateDirectory(pdfOutDir);
+        var pdf1DPath = Path.Combine(pdfOutDir, "sample-1d-cutsheet.pdf");
+        var pdf2DPath = Path.Combine(pdfOutDir, "sample-2d-cutsheet.pdf");
+        await File.WriteAllBytesAsync(pdf1DPath, pdf1DBytes);
+        await File.WriteAllBytesAsync(pdf2DPath, pdf2DBytes);
+        Assert.True(File.Exists(pdf1DPath) && new FileInfo(pdf1DPath).Length == pdf1DBytes.Length);
+        Assert.True(File.Exists(pdf2DPath) && new FileInfo(pdf2DPath).Length == pdf2DBytes.Length);
 
         // 6. Operator completes both jobs -> reservation becomes Consumed & remnants added to inventory
         var complete1DResp = await operatorClient.PostAsync($"/api/cutting-jobs/{job1D.Id}/complete", null);
