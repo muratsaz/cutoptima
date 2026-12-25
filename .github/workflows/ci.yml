@@ -23,19 +23,65 @@ jobs:
       - run: pip install -r requirements.txt
       - run: pytest -q
 
-  backend-build:
-    name: .NET 8 Backend (Build)
+  backend-integration-tests:
+    name: .NET 8 Backend (Build + Real SQL Server & Python xUnit Tests)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_PID: "Developer"
+          MSSQL_SA_PASSWORD: "CiSqlPassword!2026"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P CiSqlPassword!2026 -C -Q 'SELECT 1' || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P CiSqlPassword!2026 -Q 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 15
+          --health-start-period 20s
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: solver-service/requirements.txt
+
+      - name: Install Python solver dependencies for live integration tests
+        working-directory: solver-service
+        run: pip install -r requirements.txt
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
-      - run: dotnet restore CutOptima.sln
-      - run: dotnet build CutOptima.sln -c Release --no-restore
+
+      - name: Install Arial-compatible Liberation fonts for QuestPDF Linux rendering
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fontconfig fonts-liberation
+          fc-cache -f -v
+
+      - name: Build & Run Full xUnit Integration Suite (SQL Server + Live Python Solver)
+        working-directory: backend
+        env:
+          CUTOPTIMA_TEST_SQL_CONNECTION_TEMPLATE: "Server=127.0.0.1,1433;Database={DB};User Id=sa;Password=CiSqlPassword!2026;TrustServerCertificate=True;"
+          CUTOPTIMA_TEST_PYTHON_EXE: "python3"
+          CUTOPTIMA_TEST_ARTIFACT_DIR: "${{ runner.temp }}/cutoptima-pdfs"
+        run: |
+          dotnet restore CutOptima.sln
+          dotnet build CutOptima.sln -c Release --no-restore
+          dotnet test CutOptima.sln -c Release --no-build --logger "console;verbosity=normal"
+
+      - name: Upload Generated 1D & 2D Sample Cut Sheet PDFs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutoptima-sample-pdfs
+          path: ${{ runner.temp }}/cutoptima-pdfs/*.pdf
+          if-no-files-found: warn
 
   frontend-checks:
     name: React Frontend (Typecheck, Vitest, Build, Audit)
@@ -56,9 +102,81 @@ jobs:
       - run: npm test
       - run: npm run build
 
-  docker-compose-validate:
-    name: Docker Compose Config Validation
+  compose-smoke-test:
+    name: Docker Compose Isolated Health (200/503/200) & E2E Smoke Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose --env-file .env.example config --quiet
+
+      - name: Prepare isolated CI env file
+        run: |
+          cat > .env.ci <<'EOF'
+          MSSQL_SA_PASSWORD=CiComposeSqlPassword!2026
+          SQLSERVER_PORT=11433
+          SOLVER_API_KEY=ci-compose-solver-api-key-123456
+          SOLVER_LOG_LEVEL=INFO
+          SOLVER_TIMEOUT_SECONDS=30
+          SOLVER_MAX_RETRIES=1
+          SOLVER_MAX_CONCURRENT_REQUESTS=4
+          ASPNETCORE_ENVIRONMENT=Development
+          BACKEND_PORT=15249
+          JWT_SECRET_KEY=CiComposeJwtSecretKeyMinimum32CharactersLong!
+          JWT_ISSUER=CutOptima.Api
+          JWT_AUDIENCE=CutOptima.Client
+          JWT_ACCESS_TOKEN_MINUTES=30
+          JWT_REFRESH_TOKEN_DAYS=7
+          SEED_ADMIN_PASSWORD=CiAdminPassword!2026
+          SEED_PLANNER_PASSWORD=CiPlannerPassword!2026
+          SEED_OPERATOR_PASSWORD=CiOperatorPassword!2026
+          FRONTEND_PORT=15173
+          EOF
+
+      - name: Validate Compose config & start isolated stack
+        run: |
+          docker compose -p cutoptima-ci-smoke --env-file .env.ci config --quiet
+          docker compose -p cutoptima-ci-smoke --env-file .env.ci up --build -d --wait
+
+      - name: Verify /health returns 200 -> 503 (SQL stopped) -> 200 (SQL restored) on Backend & Nginx
+        run: |
+          check_code() {
+            local url="$1"
+            local expected="$2"
+            local actual
+            actual=$(curl -s -o /dev/null -w "%{http_code}" "$url")
+            echo "GET $url -> HTTP $actual (expected $expected)"
+            if [ "$actual" != "$expected" ]; then
+              exit 1
+            fi
+          }
+
+          check_code "http://127.0.0.1:15249/health" "200"
+          check_code "http://127.0.0.1:15173/health" "200"
+
+          echo "Stopping SQL Server container to verify HTTP 503..."
+          docker compose -p cutoptima-ci-smoke --env-file .env.ci stop sqlserver
+          sleep 3
+          check_code "http://127.0.0.1:15249/health" "503"
+          check_code "http://127.0.0.1:15173/health" "503"
+
+          echo "Starting SQL Server container back up to verify HTTP 200 recovery..."
+          docker compose -p cutoptima-ci-smoke --env-file .env.ci start sqlserver
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:15249/health")
+            if [ "$code" = "200" ]; then break; fi
+            sleep 2
+          done
+          check_code "http://127.0.0.1:15249/health" "200"
+          check_code "http://127.0.0.1:15173/health" "200"
+
+      - name: Run 1D & 2D Live E2E Smoke Test (Optimize -> Approve -> PDF -> Complete)
+        env:
+          CUTOPTIMA_SMOKE_BASE_URL: "http://127.0.0.1:15173"
+          SEED_PLANNER_PASSWORD: "CiPlannerPassword!2026"
+          SEED_OPERATOR_PASSWORD: "CiOperatorPassword!2026"
+        run: python3 scripts/ci_smoke_test.py
+
+      - name: Tear down ONLY isolated CI smoke resources
+        if: always()
+        run: |
+          docker compose -p cutoptima-ci-smoke --env-file .env.ci down -v --remove-orphans || true
+          rm -f .env.ci
