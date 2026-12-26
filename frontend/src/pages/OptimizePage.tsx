@@ -24,6 +24,7 @@ export const OptimizePage: React.FC = () => {
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
   const [optMode, setOptMode] = useState<OptimizationMode>('MinWaste');
   const [maxSeconds, setMaxSeconds] = useState('10');
+  const [maxAllowedSeconds, setMaxAllowedSeconds] = useState<number>(120);
 
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<{ message: string; solverStatus?: SolverOutcomeStatus; jobId?: string } | null>(null);
@@ -32,11 +33,15 @@ export const OptimizePage: React.FC = () => {
   useEffect(() => {
     const load = async () => {
       try {
-        const [m, s, o] = await Promise.all([
+        const [m, s, o, limits] = await Promise.all([
           apiRequest<MachineProfileDto[]>('/api/machine-profiles'),
           apiRequest<StockItemDto[]>('/api/stocks'),
           apiRequest<OrderDto[]>('/api/orders'),
+          apiRequest<{ minSolveSeconds: number; maxSolveSeconds: number }>('/api/cutting-jobs/limits').catch(() => null),
         ]);
+        if (limits && Number.isFinite(limits.maxSolveSeconds) && limits.maxSolveSeconds > 0) {
+          setMaxAllowedSeconds(limits.maxSolveSeconds);
+        }
         setMachines(m);
         setStocks(s.filter((st) => st.status === 'Available' && st.quantity > 0));
         setOrders(o);
@@ -89,8 +94,8 @@ export const OptimizePage: React.FC = () => {
 
   const parsedMaxSeconds = Number(maxSeconds.replace(',', '.'));
   const maxSecondsError =
-    !maxSeconds.trim() || !Number.isFinite(parsedMaxSeconds) || parsedMaxSeconds <= 0 || parsedMaxSeconds > 120
-      ? 'Çözüm süresi 0 ile 120 saniye arasında olmalıdır (örn. 0.05 veya 10).'
+    !maxSeconds.trim() || !Number.isFinite(parsedMaxSeconds) || parsedMaxSeconds <= 0 || parsedMaxSeconds > maxAllowedSeconds
+      ? `Çözüm süresi 0 ile ${maxAllowedSeconds} saniye arasında olmalıdır (örn. 0.05 veya 10).`
       : null;
 
   const handleRun = async (e: React.FormEvent) => {
@@ -178,7 +183,7 @@ export const OptimizePage: React.FC = () => {
               type="number"
               step="any"
               min="0.001"
-              max="120"
+              max={maxAllowedSeconds}
               value={maxSeconds}
               onChange={(e) => setMaxSeconds(e.target.value)}
               aria-invalid={!!maxSecondsError}

@@ -13,6 +13,7 @@ const STATUS_STYLES: Record<SolverOutcomeStatus, { label: string; cls: string }>
   TransportTimeout: { label: 'Taşıma Zaman Aşımı (504)', cls: 'bg-red-50 text-red-800 border-red-200' },
   TransportUnavailable: { label: 'Çözücüye Ulaşılamadı (503)', cls: 'bg-red-50 text-red-800 border-red-200' },
   TransportError: { label: 'Çözücü Yanıt Hatası (502)', cls: 'bg-red-50 text-red-800 border-red-200' },
+  Cancelled: { label: 'İstemci Tarafından İptal Edildi', cls: 'bg-slate-200 text-slate-800 border-slate-300' },
 };
 
 export const StatusBadge: React.FC<{

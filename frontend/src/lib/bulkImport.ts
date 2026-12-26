@@ -353,6 +353,15 @@ export function validateOrderRows(
     if (quantity === null) errors.quantity = 'Adet tam sayı ve >= 1 olmalıdır.';
 
     const allowRotation = parseBool(getField(raw, 'allowrotation', 'rotation', 'dondurme'), true);
+
+    const priorityStr = getField(raw, 'priority', 'oncelik', 'öncelik');
+    let priority: number | null = 1;
+    if (priorityStr) {
+      const priorityRaw = parsePositiveNumber(priorityStr);
+      priority = priorityRaw !== null && Number.isInteger(priorityRaw) ? priorityRaw : null;
+      if (priority === null) errors.priority = 'Öncelik tam sayı ve >= 1 olmalıdır.';
+    }
+
     const dueStr = getField(raw, 'duedate', 'duedateutc', 'termin');
     let dueDateIso: string | null;
     if (dueStr) {
@@ -364,7 +373,13 @@ export function validateOrderRows(
     }
 
     const payload: CreateOrderRequest | null =
-      Object.keys(errors).length === 0 && material && mode && widthMm !== null && quantity !== null && dueDateIso
+      Object.keys(errors).length === 0 &&
+      material &&
+      mode &&
+      widthMm !== null &&
+      quantity !== null &&
+      priority !== null &&
+      dueDateIso
         ? {
             orderNumber,
             customerName,
@@ -380,7 +395,7 @@ export function validateOrderRows(
                 requiredLengthM,
                 quantity,
                 allowRotation,
-                priority: 1,
+                priority,
               },
             ],
           }

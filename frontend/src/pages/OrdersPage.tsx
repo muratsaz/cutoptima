@@ -501,7 +501,7 @@ export const OrdersPage: React.FC = () => {
       {showImport && (
         <BulkImportModal
           title="Toplu Sipariş Yükleme (CSV / Excel)"
-          templateHint="OrderNumber, CustomerName, MaterialCode, Mode (Roll1D|Sheet2D), Label, WidthMm, HeightMm (2D), RequiredLengthM (1D), Quantity, AllowRotation"
+          templateHint="OrderNumber, CustomerName, MaterialCode, Mode (Roll1D|Sheet2D), Label, WidthMm, HeightMm (2D), RequiredLengthM (1D), Quantity, AllowRotation, Priority, DueDate"
           onClose={() => setShowImport(false)}
           validateRows={(rows) => validateOrderRows(rows, materials)}
           getRowLabel={(p) => `${p.orderNumber} — ${p.customerName} (${p.items[0].label})`}

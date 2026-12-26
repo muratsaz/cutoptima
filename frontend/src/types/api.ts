@@ -18,7 +18,8 @@ export type SolverOutcomeStatus =
   | 'Invalid'
   | 'TransportTimeout'
   | 'TransportUnavailable'
-  | 'TransportError';
+  | 'TransportError'
+  | 'Cancelled';
 
 export interface ProblemDetails {
   type?: string;
