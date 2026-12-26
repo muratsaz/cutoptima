@@ -1,10 +1,8 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import sampleOrdersCsv from '../../../docs/templates/sample-orders-1d-2d.csv?raw';
+import sampleStocksCsv from '../../../docs/templates/sample-stocks-1d-2d.csv?raw';
 import { readSpreadsheetRows, validateOrderRows, validateStockRows } from '../lib/bulkImport';
 import type { MaterialTypeDto } from '../types/api';
-
-const TEMPLATES_DIR = path.resolve(__dirname, '../../../docs/templates');
 
 const MATERIALS: MaterialTypeDto[] = [
   {
@@ -71,7 +69,7 @@ describe('bulkImport row and field validation', () => {
   });
 
   it('preserves 1D requiredLengthM, 2D allowRotation=false, and validates Priority on order rows', () => {
-    const rows = [
+    const rows: Record<string, string>[] = [
       {
         ordernumber: 'ORD-100',
         customername: 'Acme',
@@ -111,9 +109,7 @@ describe('bulkImport row and field validation', () => {
   });
 
   it('parses and validates the actual docs/templates/sample-orders-1d-2d.csv file with 4 valid and 0 invalid rows', async () => {
-    const csvPath = path.join(TEMPLATES_DIR, 'sample-orders-1d-2d.csv');
-    const csvText = fs.readFileSync(csvPath, 'utf-8');
-    const file = new File([csvText], 'sample-orders-1d-2d.csv', { type: 'text/csv' });
+    const file = new File([sampleOrdersCsv], 'sample-orders-1d-2d.csv', { type: 'text/csv' });
 
     const rows = await readSpreadsheetRows(file);
     const parsed = validateOrderRows(rows, MATERIALS);
@@ -208,9 +204,7 @@ describe('bulkImport row and field validation', () => {
   });
 
   it('parses and validates the actual docs/templates/sample-stocks-1d-2d.csv file with 4 valid and 0 invalid rows', async () => {
-    const csvPath = path.join(TEMPLATES_DIR, 'sample-stocks-1d-2d.csv');
-    const csvText = fs.readFileSync(csvPath, 'utf-8');
-    const file = new File([csvText], 'sample-stocks-1d-2d.csv', { type: 'text/csv' });
+    const file = new File([sampleStocksCsv], 'sample-stocks-1d-2d.csv', { type: 'text/csv' });
 
     const rows = await readSpreadsheetRows(file);
     const parsed = validateStockRows(rows, MATERIALS);
