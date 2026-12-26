@@ -1,12 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import TypeAdapter
 
 from app.models.cutting_2d import Solve2DRequest, Solve2DResponse
 from app.models.slitting_1d import Solve1DRequest, Solve1DResponse
 from app.security import verify_api_key
 from app.solvers.solver_1d import solve_1d_slitting
-from app.solvers.solver_2d import solve_2d_cutting
+from app.solvers.solver_2d import solve_2d_cutting_async
 
 router = APIRouter(prefix="/api/v1", tags=["Optimization"])
+_SOLVE_2D_RESPONSE_ADAPTER = TypeAdapter(Solve2DResponse)
 
 
 @router.post(
@@ -31,9 +33,14 @@ def solve_1d_endpoint(request: Solve1DRequest) -> Solve1DResponse:
     dependencies=[Depends(verify_api_key)],
     summary="Optimize 2D Guillotine Sheet Cutting with Kerf & Grain Direction",
 )
-def solve_2d_endpoint(request: Solve2DRequest) -> Solve2DResponse:
+async def solve_2d_endpoint(request: Solve2DRequest, http_request: Request) -> Response:
     try:
-        return solve_2d_cutting(request)
+        arrival_time = getattr(http_request.state, "arrival_time", None)
+        result = await solve_2d_cutting_async(request, enqueue_time=arrival_time)
+        return Response(
+            content=_SOLVE_2D_RESPONSE_ADAPTER.dump_json(result),
+            media_type="application/json",
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from bisect import bisect_left
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Literal
+import anyio
 
 from rectpack import (
     GuillotineBafMaxas,
@@ -602,6 +605,8 @@ def _reconstruct_guillotine_cuts(
 
     x_candidates = sorted({p.x + p.w for p in pieces if region.x < p.x + p.w < region.x + region.w})
     for x_cut in x_candidates:
+        if deadline is not None and time.perf_counter() >= deadline:
+            return False
         left_p: list[_RawPlaced] = []
         right_p: list[_RawPlaced] = []
         valid = True
@@ -668,6 +673,8 @@ def _reconstruct_guillotine_cuts(
 
     y_candidates = sorted({p.y + p.h for p in pieces if region.y < p.y + p.h < region.y + region.h})
     for y_cut in y_candidates:
+        if deadline is not None and time.perf_counter() >= deadline:
+            return False
         bot_p: list[_RawPlaced] = []
         top_p: list[_RawPlaced] = []
         valid = True
@@ -835,10 +842,15 @@ def _run_custom_guillotine(
             stock_groups.append([s, s.quantity, uw, uh])
 
     open_bins: list[_CustomBin] = []
+    placement_ticks = 0
 
     for spec in item_specs:
         sw, sh, can_rot = spec.w, spec.h, spec.allow_rotation
         for _ in range(spec.quantity):
+            placement_ticks += 1
+            if placement_ticks & 63 == 0:
+                # Cooperatively yield GIL so the asyncio event loop can accept/flush concurrent HTTP requests
+                time.sleep(0)
             if time.perf_counter() >= deadline:
                 return None
 
@@ -1412,21 +1424,82 @@ def _build_queue_timeout_response(
     )
 
 
-def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
+def solve_2d_cutting(
+    request: Solve2DRequest,
+    *,
+    enqueue_time: float | None = None,
+) -> Solve2DResponse:
     total_budget_s = max(0.0, request.max_solve_seconds)
-    enqueue_time = _QUEUE_CLOCK()
-    acquired = _SOLVE_2D_LOCK.acquire(timeout=total_budget_s)
+    if enqueue_time is None:
+        queue_start = _QUEUE_CLOCK()
+        wait_timeout_s = total_budget_s
+    else:
+        queue_start = enqueue_time
+        elapsed_before_lock = max(0.0, _QUEUE_CLOCK() - queue_start)
+        wait_timeout_s = total_budget_s - elapsed_before_lock
+        if wait_timeout_s <= 0.0:
+            return _build_queue_timeout_response(
+                request, round(elapsed_before_lock * 1000.0, 2)
+            )
+
+    acquired = _SOLVE_2D_LOCK.acquire(timeout=wait_timeout_s)
     if not acquired:
-        queue_time_ms = round(max(0.0, _QUEUE_CLOCK() - enqueue_time) * 1000.0, 2)
+        queue_time_ms = round(max(0.0, _QUEUE_CLOCK() - queue_start) * 1000.0, 2)
         return _build_queue_timeout_response(request, queue_time_ms)
 
     try:
-        queue_wait_s = max(0.0, _QUEUE_CLOCK() - enqueue_time)
+        queue_wait_s = max(0.0, _QUEUE_CLOCK() - queue_start)
         queue_time_ms = round(queue_wait_s * 1000.0, 2)
         remaining_budget_s = total_budget_s - queue_wait_s
         if remaining_budget_s <= 0.0:
             return _build_queue_timeout_response(request, queue_time_ms)
         return _solve_2d_cutting_locked(request, queue_time_ms, remaining_budget_s)
+    finally:
+        _SOLVE_2D_LOCK.release()
+
+
+async def solve_2d_cutting_async(
+    request: Solve2DRequest,
+    enqueue_time: float | None = None,
+) -> Solve2DResponse:
+    """Async API entry point that preserves exact ASGI request arrival time,
+    awaits the 2D solver lock without consuming worker threads or restarting the budget,
+    and runs the CPU-bound solver in a single worker thread within the remaining budget."""
+    total_budget_s = max(0.0, request.max_solve_seconds)
+    t_enqueue = _QUEUE_CLOCK() if enqueue_time is None else enqueue_time
+    queue_deadline = t_enqueue + total_budget_s
+
+    acquired = _SOLVE_2D_LOCK.acquire(blocking=False)
+    while not acquired:
+        remaining = queue_deadline - _QUEUE_CLOCK()
+        if remaining <= 0.0:
+            queue_time_ms = round(max(0.0, _QUEUE_CLOCK() - t_enqueue) * 1000.0, 2)
+            return _build_queue_timeout_response(request, queue_time_ms)
+        await asyncio.sleep(min(0.002, remaining))
+        acquired = _SOLVE_2D_LOCK.acquire(blocking=False)
+
+    try:
+        queue_wait_s = max(0.0, _QUEUE_CLOCK() - t_enqueue)
+        remaining_budget_s = total_budget_s - queue_wait_s
+        if remaining_budget_s <= 0.0:
+            return _build_queue_timeout_response(request, round(queue_wait_s * 1000.0, 2))
+
+        def _run_locked_from_enqueue() -> Solve2DResponse:
+            effective_queue_s = max(0.0, _QUEUE_CLOCK() - t_enqueue)
+            effective_queue_ms = round(effective_queue_s * 1000.0, 2)
+            effective_remaining_s = total_budget_s - effective_queue_s
+            if effective_remaining_s <= 0.0:
+                return _build_queue_timeout_response(request, effective_queue_ms)
+            return _solve_2d_cutting_locked(request, effective_queue_ms, effective_remaining_s)
+
+        prev_switch_interval = sys.getswitchinterval()
+        if prev_switch_interval > 0.0005:
+            sys.setswitchinterval(0.0005)
+        try:
+            return await anyio.to_thread.run_sync(_run_locked_from_enqueue)
+        finally:
+            if prev_switch_interval > 0.0005:
+                sys.setswitchinterval(prev_switch_interval)
     finally:
         _SOLVE_2D_LOCK.release()
 
