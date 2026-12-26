@@ -1,6 +1,7 @@
+import asyncio
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -304,20 +305,29 @@ def test_2d_four_concurrent_calls_queue_and_solve_time_consistency() -> None:
         "max_solve_seconds": 0.05,
     }
 
-    # Warmup
-    assert client.post("/api/v1/solve/2d", json=payload).status_code == 200
+    async def _run_concurrent() -> tuple[list[tuple[dict, float]], int, int]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as async_client:
+            # Warmup on the shared pre-warmed ASGI app and event loop
+            warm = await async_client.post("/api/v1/solve/2d", json=payload)
+            assert warm.status_code == 200
 
-    threads_before = threading.active_count()
+            threads_before = threading.active_count()
 
-    def run_one(_: int) -> tuple[dict, float]:
-        t0 = time.perf_counter()
-        resp = client.post("/api/v1/solve/2d", json=payload)
-        wall_ms = (time.perf_counter() - t0) * 1000.0
-        assert resp.status_code == 200
-        return resp.json(), wall_ms
+            async def run_one(_: int) -> tuple[dict, float]:
+                t0 = time.perf_counter()
+                resp = await async_client.post("/api/v1/solve/2d", json=payload)
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                assert resp.status_code == 200
+                return resp.json(), wall_ms
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        results = list(ex.map(run_one, range(4)))
+            results = list(await asyncio.gather(*(run_one(i) for i in range(4))))
+            threads_after = threading.active_count()
+            return results, threads_before, threads_after
+
+    results, threads_before, threads_after = asyncio.run(_run_concurrent())
 
     for data, wall_ms in results:
         total_internal_ms = data["queue_time_ms"] + data["solve_time_ms"]
@@ -358,7 +368,7 @@ def test_2d_four_concurrent_calls_queue_and_solve_time_consistency() -> None:
 
     # Lock must be released and no lingering background strategy threads remain
     assert not solver_2d._SOLVE_2D_LOCK.locked()
-    assert threading.active_count() <= threads_before
+    assert threads_after <= threads_before
 
 
 # ---------------------------------------------------------------------------
