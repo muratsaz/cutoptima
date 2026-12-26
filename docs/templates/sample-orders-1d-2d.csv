@@ -1,5 +1,5 @@
 OrderNumber,CustomerName,MaterialCode,Mode,Label,WidthMm,HeightMm,RequiredLengthM,Quantity,AllowRotation,Priority,DueDate
-ORD-1D-IMP-01,Ege Ambalaj A.S.,MAT-BOPP-30,Roll1D,420mm BOPP Film,,2000,6,true,1,2027-01-15
-ORD-1D-IMP-02,Ege Ambalaj A.S.,MAT-BOPP-30,Roll1D,340mm BOPP Film,,2000,4,true,2,2027-01-15
+ORD-1D-IMP-01,Ege Ambalaj A.S.,MAT-BOPP-30,Roll1D,420mm BOPP Film,420,,2000,6,true,1,2027-01-15
+ORD-1D-IMP-02,Ege Ambalaj A.S.,MAT-BOPP-30,Roll1D,340mm BOPP Film,340,,2000,4,true,2,2027-01-15
 ORD-2D-IMP-01,Anadolu Mobilya Ltd.,MAT-MDF-18,Sheet2D,Yan Kapak,720,560,,4,false,1,2027-01-20
 ORD-2D-IMP-02,Anadolu Mobilya Ltd.,MAT-MDF-18,Sheet2D,Raf Paneli,800,400,,6,true,2,2027-01-20

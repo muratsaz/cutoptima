@@ -329,7 +329,7 @@ def validate_2d_solution(
         guillotine_ok = True
 
         for step_idx, step in enumerate(pat.cut_steps):
-            if step_idx % 64 == 0 and _timed_out():
+            if step_idx % 16 == 0 and _timed_out():
                 return SanityCheckResult(
                     passed=False,
                     errors=["Validation interrupted: time budget exceeded."],
@@ -433,7 +433,7 @@ def validate_2d_solution(
         verified_remnant_area = 0.0
 
         for i, p in enumerate(pat.pieces):
-            if i % 64 == 0 and _timed_out():
+            if i % 16 == 0 and _timed_out():
                 return SanityCheckResult(
                     passed=False,
                     errors=["Validation interrupted: time budget exceeded."],
@@ -495,8 +495,9 @@ def validate_2d_solution(
         # O(N log N) sweep-line non-overlap & kerf preservation check (mathematically equivalent to full pairwise)
         sorted_pieces = sorted(pat.pieces, key=lambda pc: (pc.x_mm, pc.y_mm))
         n_pieces = len(sorted_pieces)
+        inner_ops = 0
         for i in range(n_pieces):
-            if i % 64 == 0 and _timed_out():
+            if i % 16 == 0 and _timed_out():
                 return SanityCheckResult(
                     passed=False,
                     errors=["Validation interrupted: time budget exceeded."],
@@ -504,6 +505,12 @@ def validate_2d_solution(
             p = sorted_pieces[i]
             p_right_with_kerf = p.x_mm + p.width_mm + c.kerf_mm - EPS
             for j in range(i + 1, n_pieces):
+                inner_ops += 1
+                if inner_ops % 512 == 0 and _timed_out():
+                    return SanityCheckResult(
+                        passed=False,
+                        errors=["Validation interrupted: time budget exceeded."],
+                    )
                 q = sorted_pieces[j]
                 if q.x_mm >= p_right_with_kerf:
                     break
@@ -517,7 +524,7 @@ def validate_2d_solution(
                     )
 
         for rem_idx, rem in enumerate(pat.remnants):
-            if rem_idx % 64 == 0 and _timed_out():
+            if rem_idx % 16 == 0 and _timed_out():
                 return SanityCheckResult(
                     passed=False,
                     errors=["Validation interrupted: time budget exceeded."],

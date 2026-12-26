@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 import threading
 import time
 from dataclasses import dataclass, field
@@ -42,6 +43,13 @@ from app.validators.sanity_check import validate_2d_solution
 
 SCALE = 1000  # 0.001 mm (micrometer) integer precision
 RECTPACK_MAX_ITEMS = 5000
+
+# Serialize pure-Python CPU-bound 2D solves in-process so concurrent callers queue
+# cleanly instead of thrashing the GIL and inflating each other's solve_time_ms.
+# Capture the real monotonic clock at import time so unit tests monkeypatching
+# `solver_2d.time.perf_counter` keep deterministic control over solve deadlines.
+_SOLVE_2D_LOCK = threading.Lock()
+_QUEUE_CLOCK = time.perf_counter
 
 
 @dataclass
@@ -250,31 +258,70 @@ class _CustomBin:
         fit_rule: Literal["bssf", "baf"],
         split_rule: Literal["sas", "las", "maxas"],
     ) -> bool:
-        best_score: tuple[int, int] | None = None
-        best_choice: tuple[int, int, int, bool] | None = None
+        best_s0 = -1
+        best_s1 = -1
+        best_idx = -1
+        best_pw = 0
+        best_ph = 0
+        best_rot = False
 
-        orientations: list[tuple[int, int, bool]] = [(spec.w, spec.h, False)]
-        if spec.allow_rotation and spec.w != spec.h:
-            orientations.append((spec.h, spec.w, True))
+        sw = spec.w
+        sh = spec.h
+        can_rot = spec.allow_rotation and sw != sh
+        is_bssf = fit_rule == "bssf"
+        piece_area = sw * sh
 
         for r_idx, rect in enumerate(self.free_rects):
-            for pw, ph, rotated in orientations:
-                if pw <= rect.w and ph <= rect.h:
-                    rem_w = rect.w - pw
-                    rem_h = rect.h - ph
-                    if fit_rule == "bssf":
-                        score = (min(rem_w, rem_h), max(rem_w, rem_h))
-                    else:  # baf
-                        score = (rect.w * rect.h - pw * ph, min(rem_w, rem_h))
+            rw = rect.w
+            rh = rect.h
+            if sw <= rw and sh <= rh:
+                rem_w = rw - sw
+                rem_h = rh - sh
+                if is_bssf:
+                    if rem_w <= rem_h:
+                        s0, s1 = rem_w, rem_h
+                    else:
+                        s0, s1 = rem_h, rem_w
+                else:  # baf
+                    s0 = rw * rh - piece_area
+                    s1 = rem_w if rem_w <= rem_h else rem_h
 
-                    if best_score is None or score < best_score:
-                        best_score = score
-                        best_choice = (r_idx, pw, ph, rotated)
+                if best_idx == -1 or s0 < best_s0 or (s0 == best_s0 and s1 < best_s1):
+                    best_s0 = s0
+                    best_s1 = s1
+                    best_idx = r_idx
+                    best_pw = sw
+                    best_ph = sh
+                    best_rot = False
+                    if s0 == 0 and s1 == 0:
+                        break
 
-        if best_choice is None:
+            if can_rot and sh <= rw and sw <= rh:
+                rem_w = rw - sh
+                rem_h = rh - sw
+                if is_bssf:
+                    if rem_w <= rem_h:
+                        s0, s1 = rem_w, rem_h
+                    else:
+                        s0, s1 = rem_h, rem_w
+                else:  # baf
+                    s0 = rw * rh - piece_area
+                    s1 = rem_w if rem_w <= rem_h else rem_h
+
+                if best_idx == -1 or s0 < best_s0 or (s0 == best_s0 and s1 < best_s1):
+                    best_s0 = s0
+                    best_s1 = s1
+                    best_idx = r_idx
+                    best_pw = sh
+                    best_ph = sw
+                    best_rot = True
+                    if s0 == 0 and s1 == 0:
+                        break
+
+        if best_idx == -1:
             return False
 
-        r_idx, pw, ph, rotated = best_choice
+        r_idx, pw, ph, rotated = best_idx, best_pw, best_ph, best_rot
         rect = self.free_rects.pop(r_idx)
 
         right_w = rect.w - pw - self.kerf
@@ -428,7 +475,7 @@ def _reconstruct_guillotine_cuts(
     if _call_counter is None:
         _call_counter = [0]
     _call_counter[0] += 1
-    if deadline is not None and _call_counter[0] % 32 == 1 and time.perf_counter() >= deadline:
+    if deadline is not None and _call_counter[0] % 16 == 1 and time.perf_counter() >= deadline:
         return False
 
     if not pieces:
@@ -775,28 +822,44 @@ def _run_custom_guillotine(
 ) -> list[CuttingPattern2D] | None:
     trim = _to_int(constraints.edge_trim_mm)
     kerf = _to_int(constraints.kerf_mm)
+    eff_trim = trim if trim == 0 else ((trim - kerf) + kerf if trim > kerf else trim + kerf)
 
-    # Keep stock pool grouped (never expand huge stock quantities into a giant list)
-    stock_groups: list[list[object]] = [[s, s.quantity] for s in stocks_ordered]
+    # Keep stock pool grouped with precomputed usable dims (never expand huge stock quantities)
+    stock_groups: list[list[object]] = []
+    for s in stocks_ordered:
+        if time.perf_counter() >= deadline:
+            return None
+        uw = _to_int(s.width_mm) - 2 * eff_trim
+        uh = _to_int(s.height_mm) - 2 * eff_trim
+        if uw > 0 and uh > 0:
+            stock_groups.append([s, s.quantity, uw, uh])
+
     open_bins: list[_CustomBin] = []
-    ops = 0
 
     for spec in item_specs:
+        sw, sh, can_rot = spec.w, spec.h, spec.allow_rotation
         for _ in range(spec.quantity):
-            ops += 1
-            if ops % 4 == 1 and time.perf_counter() >= deadline:
+            if time.perf_counter() >= deadline:
                 return None
 
             placed = False
-            for b in open_bins:
+            for b_idx, b in enumerate(open_bins):
+                if b_idx % 16 == 15 and time.perf_counter() >= deadline:
+                    return None
                 if b.try_place(spec, fit_rule, split_rule):
                     placed = True
                     break
 
             if not placed:
-                for grp in stock_groups:
+                for g_idx, grp in enumerate(stock_groups):
+                    if g_idx % 16 == 15 and time.perf_counter() >= deadline:
+                        return None
                     rem_qty = int(grp[1])
                     if rem_qty <= 0:
+                        continue
+                    uw = int(grp[2])
+                    uh = int(grp[3])
+                    if not ((sw <= uw and sh <= uh) or (can_rot and sh <= uw and sw <= uh)):
                         continue
                     cand_stock: StockSheet2D = grp[0]  # type: ignore[assignment]
                     new_bin = _CustomBin(stock=cand_stock, trim=trim, kerf=kerf)
@@ -834,25 +897,33 @@ def _run_rectpack_strategy(
     kerf = _to_int(constraints.kerf_mm)
     eff_trim = trim if trim == 0 else ((trim - kerf) + kerf if trim > kerf else trim + kerf)
 
+    # Use PackingMode.Online + PackingBin.BFF with explicit pre-sorting so packing is
+    # bit-for-bit equivalent to Offline BFF while cooperatively checking `deadline`
+    # every few rectangles — no uninterruptible pack() work lingers after timeout.
     packer = newPacker(
-        mode=PackingMode.Offline,
+        mode=PackingMode.Online,
         bin_algo=PackingBin.BFF,
         pack_algo=pack_algo,
-        sort_algo=sort_algo,
+        sort_algo=None,
         rotation=allow_global_rotation,
     )
 
     spec_by_rid: list[_ItemSpec] = []
+    rects: list[tuple[int, int, int]] = []
     for spec in item_specs:
+        rw = spec.w + kerf
+        rh = spec.h + kerf
         for _ in range(spec.quantity):
-            if len(spec_by_rid) % 64 == 0 and time.perf_counter() >= deadline:
+            if len(spec_by_rid) % 32 == 0 and time.perf_counter() >= deadline:
                 return None
             rid = len(spec_by_rid)
             spec_by_rid.append(spec)
-            packer.add_rect(spec.w + kerf, spec.h + kerf, rid=rid)
+            rects.append((rw, rh, rid))
 
     stock_by_bid: dict[str, StockSheet2D] = {}
-    for s in stocks_ordered:
+    for s_idx, s in enumerate(stocks_ordered):
+        if s_idx % 32 == 0 and time.perf_counter() >= deadline:
+            return None
         uw = _to_int(s.width_mm) - 2 * eff_trim
         uh = _to_int(s.height_mm) - 2 * eff_trim
         if uw <= 0 or uh <= 0:
@@ -860,10 +931,17 @@ def _run_rectpack_strategy(
         stock_by_bid[s.id] = s
         packer.add_bin(uw + kerf, uh + kerf, count=min(s.quantity, total_items), bid=s.id)
 
+    if not stock_by_bid or not rects or time.perf_counter() >= deadline:
+        return None
+
+    sorted_rects = sort_algo(rects)  # type: ignore[operator]
     if time.perf_counter() >= deadline:
         return None
 
-    packer.pack()
+    for idx, (rw, rh, rid) in enumerate(sorted_rects):
+        if idx % 4 == 0 and time.perf_counter() >= deadline:
+            return None
+        packer.add_rect(rw, rh, rid=rid)
 
     if time.perf_counter() >= deadline:
         return None
@@ -915,6 +993,9 @@ def _run_rectpack_strategy(
     return patterns
 
 
+_DEFAULT_RECTPACK_STRATEGY = _run_rectpack_strategy
+
+
 def _run_rectpack_with_budget(
     item_specs: list[_ItemSpec],
     total_items: int,
@@ -926,13 +1007,30 @@ def _run_rectpack_with_budget(
     deadline: float,
 ) -> tuple[list[CuttingPattern2D] | None, bool]:
     """
-    Runs uninterruptible rectpack strategy on a daemon thread and waits at most
-    `remaining = deadline - perf_counter()`. If the budget expires while rectpack
-    is still running, returns immediately with (None, True) without waiting for it.
+    Runs the rectpack strategy within `deadline`.
+    - For the default cooperatively-interruptible `_run_rectpack_strategy`, executes
+      inline on the current thread so it stops immediately at `deadline` with ZERO
+      lingering background threads or post-timeout GIL contention.
+    - If `_run_rectpack_strategy` has been monkeypatched/replaced with a potentially
+      blocking implementation, isolates it on a daemon thread bounded by `remaining`
+      so the response still returns promptly at `deadline`.
     """
     remaining = deadline - time.perf_counter()
     if remaining <= 0 or total_items > RECTPACK_MAX_ITEMS:
         return None, remaining <= 0
+
+    if _run_rectpack_strategy is _DEFAULT_RECTPACK_STRATEGY:
+        patterns = _run_rectpack_strategy(
+            item_specs,
+            total_items,
+            stocks_ordered,
+            constraints,
+            pack_algo,
+            sort_algo,
+            allow_global_rotation,
+            deadline,
+        )
+        return patterns, time.perf_counter() >= deadline
 
     done = threading.Event()
     result_box: dict[str, list[CuttingPattern2D] | None] = {"patterns": None}
@@ -992,10 +1090,13 @@ def _solve_baseline_naive_2d(
     min_rw = _to_int(c.min_remnant_width_mm)
     min_rh = _to_int(c.min_remnant_height_mm)
 
-    stock_groups: list[list[object]] = [
-        [s, s.quantity]
-        for s in sorted(request.stocks, key=lambda st: (st.is_remnant, -(st.width_mm * st.height_mm)))
-    ]
+    stock_groups: list[list[object]] = []
+    for s in sorted(request.stocks, key=lambda st: (st.is_remnant, -(st.width_mm * st.height_mm))):
+        uw = _to_int(s.width_mm) - 2 * eff_trim
+        uh = _to_int(s.height_mm) - 2 * eff_trim
+        if uw > 0 and uh > 0:
+            stock_groups.append([s, s.quantity, uw, uh])
+
     order_groups: list[list[object]] = [[o, o.quantity] for o in request.orders]
     fulfilled_by_item: dict[str, int] = {o.id: 0 for o in request.orders}
 
@@ -1024,11 +1125,13 @@ def _solve_baseline_naive_2d(
         # Find next available stock sheet fitting this item
         chosen_grp = None
         for grp in stock_groups:
+            ops += 1
+            if ops % 64 == 0 and time.perf_counter() >= deadline:
+                return False, sheets_used, fulfilled_by_item, 0.0, round(total_cost, 2)
             if int(grp[1]) <= 0:
                 continue
-            cand: StockSheet2D = grp[0]  # type: ignore[assignment]
-            uw = _to_int(cand.width_mm) - 2 * eff_trim
-            uh = _to_int(cand.height_mm) - 2 * eff_trim
+            uw = int(grp[2])
+            uh = int(grp[3])
             if ow <= uw and oh <= uh:
                 chosen_grp = grp
                 break
@@ -1204,35 +1307,152 @@ def _build_baseline_comparison(
     )
 
 
+def _check_any_item_fits_any_sheet(
+    stocks: list[StockSheet2D],
+    orders: list[OrderItem2D],
+    eff_trim_s: int,
+    deadline: float,
+) -> tuple[bool, bool]:
+    """
+    Exact O((M + N) log M) initial placeability check using a 2D Pareto skyline of
+    usable stock dimensions, strictly bounded by `deadline`.
+
+    Returns `(any_item_fits, timed_out)`.
+    When `timed_out` is True, the scan did not complete and infeasibility was NOT proven.
+    """
+    if time.perf_counter() >= deadline:
+        return False, True
+
+    usable_dims: list[tuple[int, int]] = []
+    for s in stocks:
+        if time.perf_counter() >= deadline:
+            return False, True
+        uw = _to_int(s.width_mm) - 2 * eff_trim_s
+        uh = _to_int(s.height_mm) - 2 * eff_trim_s
+        if uw > 0 and uh > 0:
+            usable_dims.append((uw, uh))
+
+    if not usable_dims:
+        return False, False
+
+    usable_dims.sort(key=lambda d: (-d[0], -d[1]))
+    skyline_desc: list[tuple[int, int]] = []
+    max_h = 0
+    for uw, uh in usable_dims:
+        if time.perf_counter() >= deadline:
+            return False, True
+        if uh > max_h:
+            skyline_desc.append((uw, uh))
+            max_h = uh
+
+    # Reverse so widths are strictly ascending and heights strictly descending:
+    # bisect_left(sky_w, ow) finds the smallest width >= ow, which has the maximum
+    # height among all usable stocks with width >= ow.
+    skyline_desc.reverse()
+    sky_w = [d[0] for d in skyline_desc]
+    sky_h = [d[1] for d in skyline_desc]
+    n_sky = len(sky_w)
+
+    for order in orders:
+        if time.perf_counter() >= deadline:
+            return False, True
+        ow = _to_int(order.width_mm)
+        oh = _to_int(order.height_mm)
+        idx = bisect_left(sky_w, ow)
+        if idx < n_sky and sky_h[idx] >= oh:
+            return True, False
+        if order.allow_rotation and ow != oh:
+            idx_r = bisect_left(sky_w, oh)
+            if idx_r < n_sky and sky_h[idx_r] >= ow:
+                return True, False
+
+    return False, False
+
+
+def _build_queue_timeout_response(
+    request: Solve2DRequest,
+    queue_time_ms: float,
+) -> Solve2DResponse:
+    empty_fulfilled = {o.id: 0 for o in request.orders}
+    unfulfilled = [
+        UnfulfilledOrder(
+            order_item_id=o.id,
+            requested_quantity=o.quantity,
+            fulfilled_quantity=0,
+            unfulfilled_quantity=o.quantity,
+        )
+        for o in request.orders
+    ]
+    return Solve2DResponse(
+        status=SolveStatus.NO_SOLUTION_WITHIN_TIME_LIMIT,
+        status_reason=(
+            f"Time budget ({request.max_solve_seconds}s) expired while waiting in the "
+            "2D solver queue before optimization could start."
+        ),
+        time_limit_reached=True,
+        selected_strategy="none",
+        strategies_evaluated=[],
+        optimization_mode=request.optimization_mode,
+        objective_priority=_objective_priority_text(request.optimization_mode),
+        queue_time_ms=queue_time_ms,
+        solve_time_ms=0.0,
+        total_sheets_used=0,
+        total_scrap_waste_area_mm2=0.0,
+        total_reusable_remnant_area_mm2=0.0,
+        total_waste_percent=0.0,
+        total_efficiency_percent=0.0,
+        total_cost=0.0,
+        patterns=[],
+        remnants_generated=[],
+        unfulfilled_orders=unfulfilled,
+        baseline_comparison=_build_baseline_comparison(
+            False, 0, dict(empty_fulfilled), 0.0, 0.0, 0, dict(empty_fulfilled), 0.0, 0.0
+        ),
+        sanity_check=SanityCheckResult(passed=True, errors=[]),
+    )
+
+
 def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
+    total_budget_s = max(0.0, request.max_solve_seconds)
+    enqueue_time = _QUEUE_CLOCK()
+    acquired = _SOLVE_2D_LOCK.acquire(timeout=total_budget_s)
+    if not acquired:
+        queue_time_ms = round(max(0.0, _QUEUE_CLOCK() - enqueue_time) * 1000.0, 2)
+        return _build_queue_timeout_response(request, queue_time_ms)
+
+    try:
+        queue_wait_s = max(0.0, _QUEUE_CLOCK() - enqueue_time)
+        queue_time_ms = round(queue_wait_s * 1000.0, 2)
+        remaining_budget_s = total_budget_s - queue_wait_s
+        if remaining_budget_s <= 0.0:
+            return _build_queue_timeout_response(request, queue_time_ms)
+        return _solve_2d_cutting_locked(request, queue_time_ms, remaining_budget_s)
+    finally:
+        _SOLVE_2D_LOCK.release()
+
+
+def _solve_2d_cutting_locked(
+    request: Solve2DRequest,
+    queue_time_ms: float,
+    remaining_budget_s: float | None = None,
+) -> Solve2DResponse:
     start_time = time.perf_counter()
-    deadline = start_time + request.max_solve_seconds
+    budget_s = request.max_solve_seconds if remaining_budget_s is None else max(0.0, remaining_budget_s)
+    deadline = start_time + budget_s
     c = request.constraints
     priority_desc = _objective_priority_text(request.optimization_mode)
     empty_fulfilled = {o.id: 0 for o in request.orders}
 
-    # Check proven infeasibility: does ANY single order item fit in ANY stock sheet?
+    # Check proven infeasibility within the shared budget: does ANY order item fit ANY stock sheet?
     trim_s = _to_int(c.edge_trim_mm)
     kerf_s = _to_int(c.kerf_mm)
     eff_trim_s = trim_s if trim_s == 0 else ((trim_s - kerf_s) + kerf_s if trim_s > kerf_s else trim_s + kerf_s)
 
-    any_item_fits_any_sheet = False
-    for order in request.orders:
-        ow = _to_int(order.width_mm)
-        oh = _to_int(order.height_mm)
-        for s in request.stocks:
-            uw = _to_int(s.width_mm) - 2 * eff_trim_s
-            uh = _to_int(s.height_mm) - 2 * eff_trim_s
-            if ow <= uw and oh <= uh:
-                any_item_fits_any_sheet = True
-                break
-            if order.allow_rotation and oh <= uw and ow <= uh:
-                any_item_fits_any_sheet = True
-                break
-        if any_item_fits_any_sheet:
-            break
+    any_item_fits_any_sheet, scan_timed_out = _check_any_item_fits_any_sheet(
+        request.stocks, request.orders, eff_trim_s, deadline
+    )
 
-    if not any_item_fits_any_sheet:
+    if scan_timed_out:
         unfulfilled = [
             UnfulfilledOrder(
                 order_item_id=o.id,
@@ -1242,19 +1462,18 @@ def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
             )
             for o in request.orders
         ]
-        b_ok, b_sheets, b_map, b_waste, b_cost = (
-            _solve_baseline_naive_2d(request, deadline)
-            if time.perf_counter() < deadline
-            else (False, 0, dict(empty_fulfilled), 0.0, 0.0)
-        )
         return Solve2DResponse(
-            status=SolveStatus.INFEASIBLE,
-            status_reason="Proven infeasible: no requested piece fits into any available stock sheet under current edge trim and grain direction constraints.",
-            time_limit_reached=False,
+            status=SolveStatus.NO_SOLUTION_WITHIN_TIME_LIMIT,
+            status_reason=(
+                f"Time budget ({request.max_solve_seconds}s) expired during initial "
+                "placeability scan before infeasibility could be proven."
+            ),
+            time_limit_reached=True,
             selected_strategy="none",
             strategies_evaluated=[],
             optimization_mode=request.optimization_mode,
             objective_priority=priority_desc,
+            queue_time_ms=queue_time_ms,
             solve_time_ms=round((time.perf_counter() - start_time) * 1000.0, 2),
             total_sheets_used=0,
             total_scrap_waste_area_mm2=0.0,
@@ -1266,7 +1485,43 @@ def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
             remnants_generated=[],
             unfulfilled_orders=unfulfilled,
             baseline_comparison=_build_baseline_comparison(
-                b_ok, b_sheets, b_map, b_waste, b_cost, 0, dict(empty_fulfilled), 0.0, 0.0
+                False, 0, dict(empty_fulfilled), 0.0, 0.0, 0, dict(empty_fulfilled), 0.0, 0.0
+            ),
+            sanity_check=SanityCheckResult(passed=True, errors=[]),
+        )
+
+    if not any_item_fits_any_sheet:
+        unfulfilled = [
+            UnfulfilledOrder(
+                order_item_id=o.id,
+                requested_quantity=o.quantity,
+                fulfilled_quantity=0,
+                unfulfilled_quantity=o.quantity,
+            )
+            for o in request.orders
+        ]
+        # No item fits any sheet (even with rotation), so naive baseline provably places 0 items.
+        return Solve2DResponse(
+            status=SolveStatus.INFEASIBLE,
+            status_reason="Proven infeasible: no requested piece fits into any available stock sheet under current edge trim and grain direction constraints.",
+            time_limit_reached=False,
+            selected_strategy="none",
+            strategies_evaluated=[],
+            optimization_mode=request.optimization_mode,
+            objective_priority=priority_desc,
+            queue_time_ms=queue_time_ms,
+            solve_time_ms=round((time.perf_counter() - start_time) * 1000.0, 2),
+            total_sheets_used=0,
+            total_scrap_waste_area_mm2=0.0,
+            total_reusable_remnant_area_mm2=0.0,
+            total_waste_percent=0.0,
+            total_efficiency_percent=0.0,
+            total_cost=0.0,
+            patterns=[],
+            remnants_generated=[],
+            unfulfilled_orders=unfulfilled,
+            baseline_comparison=_build_baseline_comparison(
+                True, 0, dict(empty_fulfilled), 0.0, 0.0, 0, dict(empty_fulfilled), 0.0, 0.0
             ),
             sanity_check=SanityCheckResult(passed=True, errors=[]),
         )
@@ -1299,7 +1554,7 @@ def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
 
     def evaluate_candidate(name: str, patterns: list[CuttingPattern2D] | None) -> None:
         nonlocal best_candidate, time_limit_reached
-        if patterns is None:
+        if not patterns:
             return
         if time.perf_counter() >= deadline:
             time_limit_reached = True
@@ -1379,7 +1634,7 @@ def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
         if time_limit_reached:
             break
 
-    # 2. rectpack Guillotine BSSF & BAF strategies (strictly time-bounded via daemon thread)
+    # 2. rectpack Guillotine BSSF & BAF strategies (cooperatively time-bounded)
     if not time_limit_reached:
         rectpack_configs = [
             ("rectpack-GuillotineBssfSas-AREA", GuillotineBssfSas, SORT_AREA),
@@ -1404,8 +1659,6 @@ def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
             )
             if timed_out:
                 time_limit_reached = True
-                if pats is not None:
-                    evaluate_candidate(name, pats)
                 break
             evaluate_candidate(name, pats)
             if time_limit_reached:
@@ -1444,6 +1697,7 @@ def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
             strategies_evaluated=strategies_evaluated,
             optimization_mode=request.optimization_mode,
             objective_priority=priority_desc,
+            queue_time_ms=queue_time_ms,
             solve_time_ms=round((time.perf_counter() - start_time) * 1000.0, 2),
             total_sheets_used=0,
             total_scrap_waste_area_mm2=0.0,
@@ -1506,6 +1760,7 @@ def solve_2d_cutting(request: Solve2DRequest) -> Solve2DResponse:
         strategies_evaluated=strategies_evaluated,
         optimization_mode=request.optimization_mode,
         objective_priority=priority_desc,
+        queue_time_ms=queue_time_ms,
         solve_time_ms=elapsed_ms,
         total_sheets_used=best_candidate.sheets_used,
         total_scrap_waste_area_mm2=best_candidate.total_scrap_area,

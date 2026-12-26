@@ -125,6 +125,7 @@ class Solve2DResponse(BaseModel):
     strategies_evaluated: list[StrategySummary]
     optimization_mode: OptimizationMode
     objective_priority: str
+    queue_time_ms: float = Field(default=0.0, ge=0.0)
     solve_time_ms: float
     total_sheets_used: int
     total_scrap_waste_area_mm2: float

@@ -67,6 +67,8 @@ services:
       SolverService__BaseUrl: "http://solver-service:8001"
       SolverService__ApiKey: "${SOLVER_API_KEY}"
       SolverService__TimeoutSeconds: "${SOLVER_TIMEOUT_SECONDS:-30}"
+      SolverService__MaxAllowedSolveSeconds: "${SOLVER_MAX_ALLOWED_SECONDS:-120}"
+      SolverService__HttpTimeoutBufferSeconds: "${SOLVER_HTTP_TIMEOUT_BUFFER_SECONDS:-2}"
       SolverService__MaxRetries: "${SOLVER_MAX_RETRIES:-1}"
       SolverService__MaxConcurrentRequests: "${SOLVER_MAX_CONCURRENT_REQUESTS:-4}"
       SeedUsers__AdminPassword: "${SEED_ADMIN_PASSWORD:-}"

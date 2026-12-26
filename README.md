@@ -80,6 +80,26 @@ flowchart TB
    docker compose down
    ```
 
+### Production İlk Kurulum (Bootstrap) ve Sağlık Kontrolü (`/health`)
+`ASPNETCORE_ENVIRONMENT=Production` modunda uygulama başlangıçta otomatik migration/seed çalıştırmaz. `/health` ucu yalnızca şu üç koşulun tamamı sağlandığında **HTTP 200** döner; aksi halde **HTTP 503** üretir:
+1. SQL Server bağlantısı erişilebilir (`database: "connected"`),
+2. Tüm EF Core migration’ları uygulanmış (`schemaReady: true`),
+3. En az bir aktif `Admin` hesabı oluşturulmuş (`adminInitialized: true`).
+
+Bu sayede yönetici parolası verilmeden çalıştırılan bir bootstrap komutu şemayı uygularsa dahi, ilk yönetici hesabı oluşturulana kadar servis hazır (`200`) görünmez. Aynı veritabanında parola ortam değişkeniyle verilerek komut güvenle yeniden çalıştırılabilir; tekrar çalıştırmalarda ikinci yönetici hesabı oluşmaz ve mevcut parola değişmez. Varsayılan `--bootstrap` demo verisi eklemez.
+
+```bash
+# Docker Compose ile (yalnızca şema migration + ilk Admin hesabı; demo verisi eklemez):
+docker compose run --rm backend dotnet CutOptima.Api.dll --bootstrap
+
+# Pilot / smoke ortamı için örnek verilerle birlikte:
+docker compose run --rm backend dotnet CutOptima.Api.dll --bootstrap --seed-demo
+
+# Yerel .NET CLI ile:
+dotnet run --project backend/src/CutOptima.Api -- --bootstrap
+```
+Kurulum tamamlandığında `/health` **HTTP 200** (`schemaReady: true`, `adminInitialized: true`) döner ve ilk `admin` hesabı giriş yapabilir.
+
 ---
 
 ## Yerel Geliştirme ve Test Komutları
