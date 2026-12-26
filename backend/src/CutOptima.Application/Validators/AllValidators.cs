@@ -1,3 +1,4 @@
+using CutOptima.Application.Common.Interfaces;
 using CutOptima.Application.DTOs;
 using CutOptima.Domain.Enums;
 using FluentValidation;
@@ -186,12 +187,15 @@ public sealed class UpdateOrderRequestValidator : AbstractValidator<UpdateOrderR
 
 public sealed class RunOptimizationRequestValidator : AbstractValidator<RunOptimizationRequest>
 {
-    public RunOptimizationRequestValidator()
+    public RunOptimizationRequestValidator(ISolverBudgetPolicy budgetPolicy)
     {
         RuleFor(x => x.MachineProfileId).NotEmpty();
         RuleFor(x => x.StockItemIds).NotEmpty().WithMessage("At least one stock item must be selected.");
         RuleFor(x => x.OrderIds).NotEmpty().WithMessage("At least one order must be selected.");
         RuleFor(x => x.OptimizationMode).IsInEnum();
-        RuleFor(x => x.MaxSolveSeconds).GreaterThan(0m).LessThanOrEqualTo(120m);
+        RuleFor(x => x.MaxSolveSeconds)
+            .GreaterThan(0m)
+            .LessThanOrEqualTo(budgetPolicy.MaxAllowedSolveSeconds)
+            .WithMessage($"MaxSolveSeconds must be between {budgetPolicy.MinSolveSeconds} and {budgetPolicy.MaxAllowedSolveSeconds} seconds.");
     }
 }

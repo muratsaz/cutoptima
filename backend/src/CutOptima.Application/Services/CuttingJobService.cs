@@ -572,19 +572,27 @@ public sealed class CuttingJobService(
             db.CuttingJobs.Add(job);
             await db.SaveChangesAsync(ct);
 
-            var call = await solverClient.Solve1DAsync(solverReq, ct);
-            if (!call.TransportSucceeded || call.Response is null)
+            try
             {
-                var failureStatus = call.TransportFailureStatus ?? SolverOutcomeStatus.TransportError;
-                job.JobStatus = CuttingJobStatus.Failed;
-                job.SolverStatus = failureStatus;
-                job.StatusReason = call.TransportErrorMessage ?? "Solver transport failure.";
-                job.UpdatedAtUtc = DateTime.UtcNow;
-                await db.SaveChangesAsync(ct);
-                throw new SolverTransportException(job.Id, failureStatus, job.StatusReason);
-            }
+                var call = await solverClient.Solve1DAsync(solverReq, ct);
+                if (!call.TransportSucceeded || call.Response is null)
+                {
+                    var failureStatus = call.TransportFailureStatus ?? SolverOutcomeStatus.TransportError;
+                    job.JobStatus = CuttingJobStatus.Failed;
+                    job.SolverStatus = failureStatus;
+                    job.StatusReason = call.TransportErrorMessage ?? "Solver transport failure.";
+                    job.UpdatedAtUtc = DateTime.UtcNow;
+                    await db.SaveChangesAsync(CancellationToken.None);
+                    throw new SolverTransportException(job.Id, failureStatus, job.StatusReason);
+                }
 
-            Apply1DResponse(db, job, call.Response, stockByCode);
+                Apply1DResponse(db, job, call.Response, stockByCode);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                await MarkJobCancelledAsync(job);
+                throw;
+            }
         }
         else
         {
@@ -624,27 +632,45 @@ public sealed class CuttingJobService(
             db.CuttingJobs.Add(job);
             await db.SaveChangesAsync(ct);
 
-            var call = await solverClient.Solve2DAsync(solverReq, ct);
-            if (!call.TransportSucceeded || call.Response is null)
+            try
             {
-                var failureStatus = call.TransportFailureStatus ?? SolverOutcomeStatus.TransportError;
-                job.JobStatus = CuttingJobStatus.Failed;
-                job.SolverStatus = failureStatus;
-                job.StatusReason = call.TransportErrorMessage ?? "Solver transport failure.";
-                job.UpdatedAtUtc = DateTime.UtcNow;
-                await db.SaveChangesAsync(ct);
-                throw new SolverTransportException(job.Id, failureStatus, job.StatusReason);
-            }
+                var call = await solverClient.Solve2DAsync(solverReq, ct);
+                if (!call.TransportSucceeded || call.Response is null)
+                {
+                    var failureStatus = call.TransportFailureStatus ?? SolverOutcomeStatus.TransportError;
+                    job.JobStatus = CuttingJobStatus.Failed;
+                    job.SolverStatus = failureStatus;
+                    job.StatusReason = call.TransportErrorMessage ?? "Solver transport failure.";
+                    job.UpdatedAtUtc = DateTime.UtcNow;
+                    await db.SaveChangesAsync(CancellationToken.None);
+                    throw new SolverTransportException(job.Id, failureStatus, job.StatusReason);
+                }
 
-            Apply2DResponse(db, job, call.Response, stockByCode);
+                Apply2DResponse(db, job, call.Response, stockByCode);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                await MarkJobCancelledAsync(job);
+                throw;
+            }
         }
 
         // IMPORTANT (Phase 2): Inventory quantities and statuses are NEVER mutated here.
         job.UpdatedAtUtc = DateTime.UtcNow;
-        await db.SaveChangesAsync(ct);
+        await db.SaveChangesAsync(CancellationToken.None);
 
         job.MachineProfile = machine;
         return MapJob(job);
+    }
+
+    private async Task MarkJobCancelledAsync(CuttingJob job)
+    {
+        using var persistCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        job.JobStatus = CuttingJobStatus.Failed;
+        job.SolverStatus = SolverOutcomeStatus.Cancelled;
+        job.StatusReason = "Optimization request was cancelled by the client before completion.";
+        job.UpdatedAtUtc = DateTime.UtcNow;
+        await db.SaveChangesAsync(persistCts.Token);
     }
 
     private static void Apply1DResponse(

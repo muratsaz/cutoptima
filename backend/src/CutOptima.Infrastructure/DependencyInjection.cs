@@ -38,6 +38,7 @@ public static class DependencyInjection
         services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
         services.AddSingleton<IJwtTokenService, JwtTokenService>();
         services.AddSingleton<ICutSheetPdfGenerator, QuestPdfCutSheetGenerator>();
+        services.AddSingleton<ISolverBudgetPolicy, ConfiguredSolverBudgetPolicy>();
 
         // Concurrency limiter shared across all PythonSolverClient instances
         services.AddSingleton(sp =>
@@ -51,8 +52,8 @@ public static class DependencyInjection
         {
             var opts = sp.GetRequiredService<IOptions<SolverClientOptions>>().Value;
             client.BaseAddress = new Uri(opts.BaseUrl);
-            // Outer HttpClient timeout slightly larger so per-attempt linked CTS controls exact timeout
-            client.Timeout = TimeSpan.FromSeconds(Math.Max(opts.TimeoutSeconds + 5, 10));
+            // Per-request linked CTS in PythonSolverClient enforces exact (MaxSolveSeconds + buffer) timeout
+            client.Timeout = Timeout.InfiniteTimeSpan;
         });
 
         // Application Services & Validators

@@ -15,9 +15,21 @@ public sealed class SolverClientOptions
     public string BaseUrl { get; set; } = "http://localhost:8001";
     public string ApiKey { get; set; } = string.Empty;
     public int TimeoutSeconds { get; set; } = 30;
+    public decimal MaxAllowedSolveSeconds { get; set; } = 120m;
+    public int HttpTimeoutBufferSeconds { get; set; } = 2;
     public int MaxRetries { get; set; } = 2;
     public int RetryBaseDelayMs { get; set; } = 200;
     public int MaxConcurrentRequests { get; set; } = 4;
+}
+
+public sealed class ConfiguredSolverBudgetPolicy(IOptions<SolverClientOptions> options) : ISolverBudgetPolicy
+{
+    public decimal MinSolveSeconds => 0.001m;
+
+    public decimal MaxAllowedSolveSeconds =>
+        Math.Clamp(options.Value.MaxAllowedSolveSeconds <= 0m ? 120m : options.Value.MaxAllowedSolveSeconds, 0.01m, 120m);
+
+    public int HttpTimeoutBufferSeconds => Math.Max(1, options.Value.HttpTimeoutBufferSeconds);
 }
 
 public sealed class PythonSolverClient : ISolverClient
@@ -54,24 +66,34 @@ public sealed class PythonSolverClient : ISolverClient
 
     public Task<SolverCallResult<Solver1DResponse>> Solve1DAsync(
         Solver1DRequest request, CancellationToken cancellationToken = default) =>
-        SendAsync<Solver1DRequest, Solver1DResponse>("/api/v1/solve/1d", request, cancellationToken);
+        SendAsync<Solver1DRequest, Solver1DResponse>("/api/v1/solve/1d", request, request.MaxSolveSeconds, cancellationToken);
 
     public Task<SolverCallResult<Solver2DResponse>> Solve2DAsync(
         Solver2DRequest request, CancellationToken cancellationToken = default) =>
-        SendAsync<Solver2DRequest, Solver2DResponse>("/api/v1/solve/2d", request, cancellationToken);
+        SendAsync<Solver2DRequest, Solver2DResponse>("/api/v1/solve/2d", request, request.MaxSolveSeconds, cancellationToken);
+
+    private TimeSpan ComputeEffectiveHttpTimeout(decimal requestedSolveSeconds)
+    {
+        var bufferSec = Math.Max(1, _options.HttpTimeoutBufferSeconds);
+        var requiredSec = (double)Math.Max(0.01m, requestedSolveSeconds) + bufferSec;
+        var configuredSec = Math.Max(1.0, _options.TimeoutSeconds);
+        return TimeSpan.FromSeconds(Math.Max(configuredSec, requiredSec));
+    }
 
     private async Task<SolverCallResult<TResponse>> SendAsync<TRequest, TResponse>(
         string path,
         TRequest payload,
+        decimal requestedSolveSeconds,
         CancellationToken cancellationToken)
     {
         await _concurrencyGate.WaitAsync(cancellationToken);
         try
         {
+            var effectiveTimeout = ComputeEffectiveHttpTimeout(requestedSolveSeconds);
             var maxAttempts = Math.Max(1, _options.MaxRetries + 1);
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(_options.TimeoutSeconds));
+                using var timeoutCts = new CancellationTokenSource(effectiveTimeout);
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
                 try
@@ -118,11 +140,11 @@ public sealed class PythonSolverClient : ISolverClient
                 }
                 catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 {
-                    _logger.LogWarning("Solver HTTP timeout after {Timeout}s on {Path}.", _options.TimeoutSeconds, path);
+                    _logger.LogWarning("Solver HTTP timeout after {Timeout:0.##}s on {Path}.", effectiveTimeout.TotalSeconds, path);
                     return new SolverCallResult<TResponse>(
                         false,
                         SolverOutcomeStatus.TransportTimeout,
-                        $"Solver HTTP request timed out after {_options.TimeoutSeconds}s.",
+                        $"Solver HTTP request timed out after {effectiveTimeout.TotalSeconds:0.##}s.",
                         default,
                         null);
                 }

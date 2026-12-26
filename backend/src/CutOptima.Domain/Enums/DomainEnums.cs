@@ -62,7 +62,8 @@ public enum SolverOutcomeStatus
     Invalid = 7,
     TransportTimeout = 8,
     TransportUnavailable = 9,
-    TransportError = 10
+    TransportError = 10,
+    Cancelled = 11
 }
 
 public enum UserRole

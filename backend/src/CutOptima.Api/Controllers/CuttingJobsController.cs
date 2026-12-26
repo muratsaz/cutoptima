@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using CutOptima.Application.Common.Exceptions;
+using CutOptima.Application.Common.Interfaces;
 using CutOptima.Application.DTOs;
 using CutOptima.Application.Services;
 using CutOptima.Domain.Enums;
@@ -14,8 +15,19 @@ namespace CutOptima.Api.Controllers;
 [Authorize]
 public sealed class CuttingJobsController(
     CuttingJobService service,
-    IValidator<RunOptimizationRequest> runValidator) : ControllerBase
+    IValidator<RunOptimizationRequest> runValidator,
+    ISolverBudgetPolicy budgetPolicy) : ControllerBase
 {
+    [HttpGet("limits")]
+    [Authorize(Roles = "Admin,Planner,Operator")]
+    public ActionResult<object> GetLimits() =>
+        Ok(new
+        {
+            minSolveSeconds = budgetPolicy.MinSolveSeconds,
+            maxSolveSeconds = budgetPolicy.MaxAllowedSolveSeconds,
+            httpTimeoutBufferSeconds = budgetPolicy.HttpTimeoutBufferSeconds
+        });
+
     [HttpGet]
     [Authorize(Roles = "Admin,Planner,Operator")]
     public async Task<ActionResult<List<CuttingJobDto>>> GetAll(
