@@ -63,7 +63,11 @@ public sealed class CutOptimaWebApplicationFactory : WebApplicationFactory<Progr
 
     public string SolverBaseUrl { get; set; } = "http://127.0.0.1:8001";
     public int SolverTimeoutSeconds { get; set; } = 15;
+    public decimal SolverMaxAllowedSolveSeconds { get; set; } = 120m;
+    public int SolverHttpTimeoutBufferSeconds { get; set; } = 2;
     public int SolverMaxRetries { get; set; } = 1;
+    public string EnvironmentName { get; set; } = "Testing";
+    public string? OverrideAdminPassword { get; set; }
     public HttpMessageHandler? CustomSolverHandler { get; set; }
     public SaveChangesInterceptor? DbInterceptor { get; set; }
 
@@ -74,7 +78,7 @@ public sealed class CutOptimaWebApplicationFactory : WebApplicationFactory<Progr
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        builder.UseEnvironment("Testing");
+        builder.UseEnvironment(EnvironmentName);
 
         builder.ConfigureAppConfiguration((_, cfg) =>
         {
@@ -89,10 +93,12 @@ public sealed class CutOptimaWebApplicationFactory : WebApplicationFactory<Progr
                 ["SolverService:BaseUrl"] = SolverBaseUrl,
                 ["SolverService:ApiKey"] = SolverApiKey,
                 ["SolverService:TimeoutSeconds"] = SolverTimeoutSeconds.ToString(),
+                ["SolverService:MaxAllowedSolveSeconds"] = SolverMaxAllowedSolveSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ["SolverService:HttpTimeoutBufferSeconds"] = SolverHttpTimeoutBufferSeconds.ToString(),
                 ["SolverService:MaxRetries"] = SolverMaxRetries.ToString(),
                 ["SolverService:RetryBaseDelayMs"] = "20",
                 ["SolverService:MaxConcurrentRequests"] = "4",
-                ["SeedUsers:AdminPassword"] = AdminPassword,
+                ["SeedUsers:AdminPassword"] = OverrideAdminPassword ?? AdminPassword,
                 ["SeedUsers:PlannerPassword"] = PlannerPassword,
                 ["SeedUsers:OperatorPassword"] = OperatorPassword
             });
@@ -123,7 +129,7 @@ public sealed class CutOptimaWebApplicationFactory : WebApplicationFactory<Progr
                     var http = new HttpClient(CustomSolverHandler, disposeHandler: false)
                     {
                         BaseAddress = new Uri(opts.Value.BaseUrl),
-                        Timeout = TimeSpan.FromSeconds(Math.Max(opts.Value.TimeoutSeconds + 5, 10))
+                        Timeout = Timeout.InfiniteTimeSpan
                     };
                     return new PythonSolverClient(http, opts, logger, gate);
                 });
