@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Serialization;
 using CutOptima.Api.Middleware;
+using CutOptima.Domain.Enums;
 using CutOptima.Infrastructure;
 using CutOptima.Infrastructure.Persistence;
 using CutOptima.Infrastructure.Persistence.Seed;
@@ -104,33 +105,75 @@ app.UseAuthorization();
 
 app.MapGet("/health", async (CutOptimaDbContext db, CancellationToken ct) =>
 {
-    bool dbOk;
+    var dbOk = false;
+    var schemaReady = false;
+    var adminInitialized = false;
+    var pendingCount = -1;
+
     try
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
         dbOk = await db.Database.CanConnectAsync(timeoutCts.Token);
+        if (dbOk)
+        {
+            var applied = (await db.Database.GetAppliedMigrationsAsync(timeoutCts.Token)).ToList();
+            var pending = (await db.Database.GetPendingMigrationsAsync(timeoutCts.Token)).ToList();
+            pendingCount = pending.Count;
+            schemaReady = applied.Count > 0 && pending.Count == 0;
+            if (schemaReady)
+            {
+                adminInitialized = await db.Users.AsNoTracking()
+                    .AnyAsync(u => u.Role == UserRole.Admin && u.IsActive, timeoutCts.Token);
+            }
+        }
     }
     catch
     {
         dbOk = false;
+        schemaReady = false;
+        adminInitialized = false;
     }
 
+    var healthy = dbOk && schemaReady && adminInitialized;
     var payload = new
     {
-        status = dbOk ? "healthy" : "unhealthy",
+        status = healthy ? "healthy" : "unhealthy",
         service = "CutOptima.Api",
-        database = dbOk ? "connected" : "unreachable"
+        database = dbOk ? "connected" : "unreachable",
+        schemaReady,
+        adminInitialized,
+        pendingMigrations = pendingCount >= 0 ? (int?)pendingCount : null
     };
 
-    return dbOk
+    return healthy
         ? Results.Ok(payload)
         : Results.Json(payload, statusCode: StatusCodes.Status503ServiceUnavailable);
 }).AllowAnonymous();
 
 app.MapControllers();
 
-// Auto-apply migrations & idempotent seed in Development (skipped during Testing where tests control DB lifecycle)
+// Production one-shot bootstrap CLI mode: `dotnet CutOptima.Api.dll --bootstrap [--seed-demo]`
+if (args.Any(a => a.Equals("--bootstrap", StringComparison.OrdinalIgnoreCase)))
+{
+    var includeDemo = args.Any(a => a.Equals("--seed-demo", StringComparison.OrdinalIgnoreCase));
+    try
+    {
+        using var scope = app.Services.CreateScope();
+        var seeder = scope.ServiceProvider.GetRequiredService<DbSeeder>();
+        await seeder.BootstrapProductionAsync(includeDemo);
+        Console.WriteLine($"CutOptima bootstrap completed successfully (includeDemoData={includeDemo}).");
+        Environment.ExitCode = 0;
+    }
+    catch (InvalidOperationException ex)
+    {
+        Console.Error.WriteLine($"[CutOptima Bootstrap Error] {ex.Message}");
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
+// Auto-apply migrations & idempotent seed in Development (skipped in Production & Testing)
 if (app.Environment.IsDevelopment())
 {
     using var scope = app.Services.CreateScope();

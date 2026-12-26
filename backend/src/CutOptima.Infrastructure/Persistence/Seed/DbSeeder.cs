@@ -19,6 +19,33 @@ public sealed class DbSeeder(
     IPasswordHasher<User> passwordHasher,
     IOptions<SeedUsersOptions> seedUsersOptions)
 {
+    /// <summary>
+    /// Documented Production bootstrap: applies EF Core migrations and creates the initial Admin account
+    /// (plus optional Planner/Operator accounts if configured in external environment variables).
+    /// Throws if no Admin user exists and SeedUsers:AdminPassword is missing.
+    /// </summary>
+    public async Task BootstrapProductionAsync(bool includeDemoData = false, CancellationToken ct = default)
+    {
+        await db.Database.MigrateAsync(ct);
+
+        var opts = seedUsersOptions.Value;
+        var hasAdmin = await db.Users.AnyAsync(u => u.Role == UserRole.Admin && u.IsActive, ct);
+        if (!hasAdmin && string.IsNullOrWhiteSpace(opts.AdminPassword))
+        {
+            throw new InvalidOperationException(
+                "Production bootstrap requires 'SeedUsers:AdminPassword' (environment variable SeedUsers__AdminPassword) to create the initial Admin account.");
+        }
+
+        await EnsureUserAsync("admin", "admin@cutoptima.local", "System Administrator", UserRole.Admin, opts.AdminPassword, ct);
+        await EnsureUserAsync("planner", "planner@cutoptima.local", "Production Planner", UserRole.Planner, opts.PlannerPassword, ct);
+        await EnsureUserAsync("operator", "operator@cutoptima.local", "Machine Operator", UserRole.Operator, opts.OperatorPassword, ct);
+
+        if (includeDemoData)
+        {
+            await SeedAsync(ct);
+        }
+    }
+
     public async Task SeedAsync(CancellationToken ct = default)
     {
         var opts = seedUsersOptions.Value;
